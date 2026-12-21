@@ -6,7 +6,8 @@ ApplicationWindow {
     id: window
     required property QtObject backend
     property int selectedPage: 0
-    title: "Moon 1.0"
+    property bool closeToTray: false
+    title: "Moon " + Qt.application.version
     width: 1160
     height: 760
     minimumWidth: 900
@@ -28,7 +29,10 @@ ApplicationWindow {
 
     onClosing: function(close) {
         close.accepted = backend.canClose
-        if (!close.accepted) backend.shutdown()
+        if (!close.accepted) {
+            if (closeToTray && backend.state !== "closing") hide()
+            else backend.shutdown()
+        }
     }
 
     RowLayout {
@@ -123,7 +127,7 @@ ApplicationWindow {
                     }
                     Text {
                         Layout.fillWidth: true
-                        text: "Moon 1.0"
+                        text: window.title
                         color: Theme.muted
                         font.pixelSize: 13
                     }

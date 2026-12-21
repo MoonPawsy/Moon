@@ -4,9 +4,10 @@ Canvas {
     id: orb
     property string activity: "idle"
     property real time: 0
-    readonly property bool recording: activity === "recording"
-    readonly property bool processing: ["starting", "finishing", "loading", "recognizing", "executing", "closing"].includes(activity)
-    readonly property color accent: activity === "error" ? "#fb819c"
+    readonly property bool recording: ["recording", "auto_recording"].includes(activity)
+    readonly property bool processing: ["starting", "finishing", "loading", "recognizing", "executing", "closing",
+                                        "wake_loading", "wake_starting", "wake_prompt"].includes(activity)
+    readonly property color accent: ["error", "wake_error"].includes(activity) ? "#fb819c"
                                     : recording ? "#ea91ff"
                                     : processing ? "#98abff" : "#a681ff"
     implicitWidth: 400
@@ -14,7 +15,8 @@ Canvas {
     onActivityChanged: requestPaint()
 
     Timer {
-        running: orb.visible && orb.width > 0
+        running: orb.visible && orb.width > 0 && orb.Window.window !== null
+                 && orb.Window.window.visibility !== Window.Hidden && orb.Window.window.visibility !== Window.Minimized
         repeat: true
         interval: 33
         onTriggered: {

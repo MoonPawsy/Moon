@@ -4,6 +4,7 @@ from PySide6.QtCore import QObject, Qt, Signal, Slot
 
 from .actions import execute_action
 from .audio import Recorder, input_devices
+from .listener import WakeListener
 from .recognition import Recognizer
 
 
@@ -23,6 +24,7 @@ class Worker(QObject):
         self.recording_id = 0
         self.discovered = False
         self.recognizer = Recognizer(cache)
+        self.wake = WakeListener(cache, self)
         self.stream_finished.connect(self._stream_finished, Qt.ConnectionType.QueuedConnection)
 
     @Slot()
@@ -36,6 +38,9 @@ class Worker(QObject):
 
     @Slot(str)
     def start(self, device_id: str):
+        if not self.wake.stop():
+            self.speech_failed.emit("Не удалось освободить микрофон для ручной записи.")
+            return
         self.recording_id += 1
         recording_id = self.recording_id
         try:
@@ -65,7 +70,10 @@ class Worker(QObject):
         if audio is None:
             self.recognized.emit("")
             return
+        self.transcribe(audio, model)
 
+    @Slot(object, str)
+    def transcribe(self, audio, model: str):
         self.select_model(model)
         if self.recognizer.model is None:
             self.phase.emit("loading")
@@ -108,5 +116,6 @@ class Worker(QObject):
 
     @Slot()
     def shutdown(self):
+        self.wake.stop()
         self._discard_recording()
         self.stopped.emit()

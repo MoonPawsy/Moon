@@ -9,6 +9,7 @@ from .audio import MAX_RECORDING_SECONDS
 from .commands import ACTION_LABELS, Command, CommandError, normalize_phrase
 from .recognition import MODELS
 from .storage import Store
+from .wake import DEFAULT_WAKE_PHRASE, parse_wake_phrase
 from .worker import Worker
 
 
@@ -22,6 +23,12 @@ STATE_LABELS = {
     "executing": "Выполнение команды",
     "error": "Требуется внимание",
     "closing": "Завершение работы",
+    "wake_loading": "Загрузка Vosk",
+    "wake_starting": "Подключение микрофона",
+    "listening": "Ожидание фразы активации",
+    "wake_prompt": "Фраза активации распознана",
+    "auto_recording": "Запись команды",
+    "wake_error": "Прослушивание прервано",
 }
 OUTCOME_LABELS = {
     "done": "Выполнено", "unmatched": "Нет совпадения",
@@ -38,12 +45,16 @@ class Controller(QObject):
     feedbackChanged = Signal()
     secondsChanged = Signal()
     closeReady = Signal()
+    activationChanged = Signal()
+    activationStatusChanged = Signal()
 
     _discover = Signal()
     _start = Signal(str)
     _finish = Signal(str)
     _select_model = Signal(str)
     _execute = Signal(object)
+    _wake_config = Signal(bool, bool, str, str, int)
+    _transcribe = Signal(object, str)
     _shutdown = Signal()
 
     def __init__(self, store: Store, directory: Path):
@@ -59,6 +70,11 @@ class Controller(QObject):
         if self._preferences_model not in MODELS:
             self._preferences_model = "small"
         self._device_id = store.setting("microphone", "")
+        self._wake_enabled = store.setting("wake_enabled", "0") == "1"
+        self._wake_phrase = store.setting("wake_phrase", DEFAULT_WAKE_PHRASE)
+        self._wake_revision = 0
+        self._wake_state = "off"
+        self._wake_message = ""
         self._devices = []
         self._device_error = ""
         self._discovering = False
@@ -80,6 +96,8 @@ class Controller(QObject):
         self._finish.connect(self.worker.finish)
         self._select_model.connect(self.worker.select_model)
         self._execute.connect(self.worker.execute)
+        self._wake_config.connect(self.worker.wake.configure)
+        self._transcribe.connect(self.worker.transcribe)
         self._shutdown.connect(self.worker.shutdown)
         self.worker.phase.connect(self._set_state)
         self.worker.devices_found.connect(self._update_devices)
@@ -87,6 +105,8 @@ class Controller(QObject):
         self.worker.recognized.connect(self._voice_result)
         self.worker.speech_failed.connect(self._voice_error)
         self.worker.action_done.connect(self._action_result)
+        self.worker.wake.status.connect(self._update_wake)
+        self.worker.wake.captured.connect(self._wake_captured)
         self.worker.stopped.connect(self.thread.quit)
         self.thread.finished.connect(self.worker.deleteLater)
         self.thread.finished.connect(self._closed)
@@ -95,15 +115,93 @@ class Controller(QObject):
 
     @Property(str, notify=statusChanged)
     def state(self):
+        if self.available and self._wake_state in STATE_LABELS:
+            return self._wake_state
         return self._state
 
     @Property(str, notify=statusChanged)
     def statusLabel(self):
-        return STATE_LABELS[self._state]
+        return STATE_LABELS[self.state]
 
     @Property(bool, notify=statusChanged)
     def available(self):
         return self._state in {"idle", "error"}
+
+    @Property(bool, notify=activationChanged)
+    def activationEnabled(self):
+        return self._wake_enabled
+
+    @Property(str, notify=activationChanged)
+    def activationPhrase(self):
+        return self._wake_phrase
+
+    @Property(str, notify=activationStatusChanged)
+    def activationStatus(self):
+        if self._wake_message:
+            return self._wake_message
+        return {
+            "off": "Прослушивание выключено",
+            "paused": "Прослушивание приостановлено",
+            "wake_loading": "Подготовка Vosk. При первом включении модель скачивается из интернета.",
+            "wake_starting": "Подключение микрофона",
+            "listening": "Микрофон включён. Ожидание фразы активации.",
+            "wake_prompt": "Фраза активации распознана",
+            "auto_recording": "Запись команды. Пауза в речи завершает запись.",
+            "wake_error": "Прослушивание прервано",
+        }[self._wake_state]
+
+    def _sync_wake(self):
+        self._wake_config.emit(self._wake_enabled, self.available and not self._discovering,
+                               self._wake_phrase, self._device_id, self._wake_revision)
+
+    @Slot(bool)
+    def setActivationEnabled(self, enabled):
+        if self._state == "closing" or enabled == self._wake_enabled:
+            return
+        try:
+            self.store.set_setting("wake_enabled", "1" if enabled else "0")
+        except sqlite3.Error as exc:
+            self._set_feedback(f"Не удалось сохранить настройку активации. {exc}")
+        else:
+            self._wake_enabled = enabled
+            self._wake_revision += 1
+            self._sync_wake()
+        self.activationChanged.emit()
+
+    @Slot(str, result=str)
+    def setActivationPhrase(self, phrase):
+        try:
+            phrase = parse_wake_phrase(phrase)
+            if phrase == self._wake_phrase:
+                return ""
+            self.store.set_setting("wake_phrase", phrase)
+        except ValueError as exc:
+            return str(exc)
+        except sqlite3.Error as exc:
+            return f"Не удалось сохранить фразу активации. {exc}"
+        self._wake_phrase = phrase
+        self._wake_revision += 1
+        self.activationChanged.emit()
+        self._sync_wake()
+        return ""
+
+    @Slot(int, str, str)
+    def _update_wake(self, revision, state, message):
+        if revision == self._wake_revision and self._state != "closing":
+            self._wake_state, self._wake_message = state, message
+            self.activationStatusChanged.emit()
+            self.statusChanged.emit()
+
+    @Slot(int, object)
+    def _wake_captured(self, revision, audio):
+        if (revision != self._wake_revision or not self._wake_enabled or
+                not self.available or self._discovering):
+            return
+        self._set_state("finishing")
+        if audio is None:
+            self._voice_result("")
+        else:
+            self._transcribe.emit(audio, self._preferences_model)
 
     @Property(int, notify=secondsChanged)
     def seconds(self):
@@ -197,6 +295,7 @@ class Controller(QObject):
     def _set_state(self, state):
         if self._state == "closing":
             return
+        was_available = self.available
         self._state = state
         if state == "recording":
             self._seconds = 0
@@ -205,6 +304,8 @@ class Controller(QObject):
             self._timer.start()
         else:
             self._timer.stop()
+        if self.available != was_available:
+            self._sync_wake()
         self.statusChanged.emit()
 
     def _update_recording(self):
@@ -220,7 +321,7 @@ class Controller(QObject):
         if self._state == "recording":
             self._set_state("finishing")
             self._finish.emit(self._preferences_model)
-        elif self.available:
+        elif self.available and not self._discovering:
             self.clearFeedback()
             self._set_state("starting")
             self._start.emit(self._device_id)
@@ -229,6 +330,8 @@ class Controller(QObject):
     def refreshDevices(self):
         if self.available and not self._discovering:
             self._discovering = True
+            self._wake_revision += 1
+            self._sync_wake()
             self.settingsChanged.emit()
             self._discover.emit()
 
@@ -238,6 +341,7 @@ class Controller(QObject):
         self._device_error = error
         self._discovering = False
         self.settingsChanged.emit()
+        self._sync_wake()
 
     @Slot(str, str)
     def _update_model(self, name, status):
@@ -267,6 +371,8 @@ class Controller(QObject):
                 self._set_feedback(f"Не удалось сохранить микрофон. {exc}")
             else:
                 self._device_id = device_id
+                self._wake_revision += 1
+                self._sync_wake()
             self.settingsChanged.emit()
 
     @Slot(QUrl, result=str)

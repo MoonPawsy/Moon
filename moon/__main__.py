@@ -5,16 +5,17 @@ from pathlib import Path
 from PySide6.QtCore import QUrl
 from PySide6.QtQml import QQmlApplicationEngine
 from PySide6.QtQuickControls2 import QQuickStyle
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
 
 from .controller import Controller
 from .storage import Store, data_directory
+from .tray import Tray
 
 
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Moon")
-    app.setApplicationVersion("1.0")
+    app.setApplicationVersion("1.1")
     app.setQuitOnLastWindowClosed(False)
     QQuickStyle.setStyle("Fusion")
     try:
@@ -32,16 +33,24 @@ def main() -> int:
         return 1
 
     engine = QQmlApplicationEngine()
+    has_tray = QSystemTrayIcon.isSystemTrayAvailable()
     backend.closeReady.connect(app.quit)
-    engine.setInitialProperties({"backend": backend})
+    engine.setInitialProperties({"backend": backend, "closeToTray": has_tray})
     engine.load(QUrl.fromLocalFile(str(Path(__file__).parent / "qml" / "Main.qml")))
     loaded = bool(engine.rootObjects())
-    if not loaded:
+    tray = None
+    if loaded and has_tray:
+        tray = Tray(engine.rootObjects()[0], backend)
+        tray.show()
+    elif not loaded:
         backend.shutdown()
     try:
         exit_code = app.exec()
         return exit_code if loaded else 1
     finally:
+        if tray is not None:
+            tray.hide()
+        del engine
         store.close()
 
 

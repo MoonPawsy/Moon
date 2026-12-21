@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 
 PageScroll {
@@ -52,6 +53,69 @@ PageScroll {
                     Layout.fillWidth: true
                     text: page.backend.microphoneStatus
                     color: Theme.muted
+                    font.pixelSize: 13
+                    wrapMode: Text.Wrap
+                }
+            }
+        }
+
+        Panel {
+            Layout.fillWidth: true
+            implicitHeight: activation.implicitHeight + 38
+            ColumnLayout {
+                id: activation
+                property string error: ""
+                anchors.fill: parent
+                anchors.margins: 19
+                spacing: 11
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    Glyph { name: "moon"; Layout.preferredWidth: 20; Layout.preferredHeight: 20 }
+                    Text {
+                        Layout.fillWidth: true
+                        text: "Голосовая активация"
+                        color: Theme.text
+                        font.family: Theme.displayFont
+                        font.pixelSize: 20
+                        font.weight: Font.DemiBold
+                    }
+                    Switch {
+                        objectName: "activationSwitch"
+                        text: "Прослушивание"
+                        checked: page.backend.activationEnabled
+                        enabled: page.backend.state !== "closing"
+                        onToggled: page.backend.setActivationEnabled(checked)
+                    }
+                }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    UiField {
+                        id: phrase
+                        objectName: "activationPhrase"
+                        Layout.fillWidth: true
+                        Accessible.name: "Фраза активации"
+                        text: page.backend.activationPhrase
+                        placeholderText: "Фраза активации"
+                        function save() {
+                            activation.error = page.backend.setActivationPhrase(text)
+                            if (!activation.error) text = page.backend.activationPhrase
+                        }
+                        onAccepted: save()
+                        onTextEdited: activation.error = ""
+                    }
+                    UiButton {
+                        objectName: "saveActivationPhrase"
+                        text: "Сохранить фразу"
+                        enabled: phrase.text !== page.backend.activationPhrase
+                        onClicked: phrase.save()
+                    }
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: activation.error || page.backend.activationStatus
+                    color: activation.error || page.backend.state === "wake_error" ? Theme.red : Theme.muted
                     font.pixelSize: 13
                     wrapMode: Text.Wrap
                 }

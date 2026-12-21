@@ -6,13 +6,22 @@ PageScroll {
     required property QtObject backend
     signal openJournal()
     readonly property bool recording: backend.state === "recording"
+    readonly property bool autoRecording: backend.state === "auto_recording"
     readonly property var event: backend.lastEvent
     readonly property bool hasEvent: event.id !== undefined
-    readonly property bool active: !backend.available && !recording
+    readonly property bool active: (!backend.available && !recording)
+                                   || ["wake_loading", "wake_starting", "wake_prompt"].includes(backend.state)
+    readonly property bool problem: ["error", "wake_error"].includes(backend.state)
 
     function guidance() {
         switch (backend.state) {
         case "starting": return "Открываем выбранное устройство ввода."
+        case "wake_starting": return "Подключаем микрофон для голосовой активации."
+        case "wake_loading": return backend.activationStatus
+        case "listening": return "Произнесите «" + backend.activationPhrase + "» и дождитесь звукового сигнала."
+        case "wake_prompt": return "Дождитесь сигнала и произнесите команду."
+        case "auto_recording": return "Произнесите команду. Пауза в речи завершит запись."
+        case "wake_error": return backend.activationStatus
         case "recording": return "Произнесите команду и нажмите «Остановить запись»."
         case "finishing": return "Подготавливаем звук к распознаванию."
         case "loading": return "При первом запуске модель скачивается из интернета."
@@ -63,9 +72,9 @@ PageScroll {
                     Layout.alignment: Qt.AlignVCenter
                     spacing: 13
                     Badge {
-                        label: page.recording ? "Микрофон включён" : page.active ? "В процессе"
-                                              : page.backend.state === "error" ? "Ошибка" : "В ожидании"
-                        ink: page.recording ? "#efa5fa" : page.backend.state === "error" ? Theme.red : Theme.lavender
+                        label: page.recording || page.autoRecording || page.backend.state === "listening"
+                               ? "Микрофон включён" : page.active ? "В процессе" : page.problem ? "Ошибка" : "В ожидании"
+                        ink: page.recording || page.autoRecording ? "#efa5fa" : page.problem ? Theme.red : Theme.lavender
                     }
                     Text {
                         Layout.fillWidth: true
@@ -89,10 +98,10 @@ PageScroll {
                         objectName: "recordButton"
                         Layout.topMargin: 5
                         buttonHeight: 49
-                        text: page.recording ? "Остановить запись" : "Начать запись"
+                        text: page.recording ? "Остановить запись" : page.autoRecording ? "Начать ручную запись" : "Начать запись"
                         iconName: page.recording ? "stop" : "mic"
                         variant: "primary"
-                        enabled: page.backend.available || page.recording
+                        enabled: (page.backend.available && !page.backend.discovering) || page.recording
                         onClicked: page.backend.toggleRecording()
                     }
                     Text {
