@@ -1,0 +1,202 @@
+import QtQuick
+import QtQuick.Layouts
+
+PageScroll {
+    id: page
+    required property QtObject backend
+    signal openJournal()
+    readonly property bool recording: backend.state === "recording"
+    readonly property var event: backend.lastEvent
+    readonly property bool hasEvent: event.id !== undefined
+    readonly property bool active: !backend.available && !recording
+
+    function guidance() {
+        switch (backend.state) {
+        case "starting": return "Открываем выбранное устройство ввода."
+        case "recording": return "Произнесите команду и нажмите «Остановить запись»."
+        case "finishing": return "Подготавливаем звук к распознаванию."
+        case "loading": return "При первом запуске модель скачивается из интернета."
+        case "recognizing": return "Преобразуем запись в текст."
+        case "executing": return "Запускаем действие для найденной команды."
+        case "closing": return "Дожидаемся завершения текущей операции."
+        case "error": return "Подробности доступны в последнем событии."
+        default: return "Начните запись, чтобы произнести одну из сохранённых команд."
+        }
+    }
+
+    ColumnLayout {
+        width: page.availableWidth
+        spacing: 20
+        PageHeader {
+            Layout.fillWidth: true
+            title: "Голосовой помощник"
+            description: "Записывайте фразы и запускайте свои команды."
+        }
+
+        Panel {
+            Layout.fillWidth: true
+            Layout.preferredHeight: 334
+            color: "#1a1429"
+            border.color: "#3f3056"
+            gradient: Gradient {
+                orientation: Gradient.Horizontal
+                GradientStop { position: 0; color: "#241936" }
+                GradientStop { position: 1; color: "#191523" }
+            }
+
+            RowLayout {
+                anchors.fill: parent
+                anchors.leftMargin: 14
+                anchors.rightMargin: 28
+                spacing: 14
+                Orb {
+                    Layout.fillWidth: true
+                    Layout.fillHeight: true
+                    Layout.minimumWidth: 260
+                    Layout.preferredWidth: 400
+                    activity: page.backend.state
+                }
+                ColumnLayout {
+                    Layout.fillWidth: true
+                    Layout.preferredWidth: 312
+                    Layout.minimumWidth: 224
+                    Layout.alignment: Qt.AlignVCenter
+                    spacing: 13
+                    Badge {
+                        label: page.recording ? "Микрофон включён" : page.active ? "В процессе"
+                                              : page.backend.state === "error" ? "Ошибка" : "В ожидании"
+                        ink: page.recording ? "#efa5fa" : page.backend.state === "error" ? Theme.red : Theme.lavender
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: page.backend.statusLabel
+                        color: Theme.text
+                        font.family: Theme.displayFont
+                        font.pixelSize: 29
+                        font.weight: Font.DemiBold
+                        wrapMode: Text.Wrap
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        Layout.minimumHeight: 42
+                        text: page.guidance()
+                        color: Theme.muted
+                        font.family: Theme.bodyFont
+                        font.pixelSize: 15
+                        wrapMode: Text.Wrap
+                    }
+                    UiButton {
+                        objectName: "recordButton"
+                        Layout.topMargin: 5
+                        buttonHeight: 49
+                        text: page.recording ? "Остановить запись" : "Начать запись"
+                        iconName: page.recording ? "stop" : "mic"
+                        variant: "primary"
+                        enabled: page.backend.available || page.recording
+                        onClicked: page.backend.toggleRecording()
+                    }
+                    Text {
+                        text: page.recording ? "00:" + String(page.backend.seconds).padStart(2, "0") + " / 00:30"
+                                             : "До 30 секунд на запись"
+                        color: Theme.muted
+                        font.pixelSize: 12
+                        font.family: Theme.bodyFont
+                    }
+                }
+            }
+        }
+
+        RowLayout {
+            Layout.fillWidth: true
+            spacing: 16
+            Panel {
+                Layout.fillWidth: true
+                Layout.preferredWidth: 1
+                Layout.fillHeight: true
+                implicitHeight: textTest.implicitHeight + 36
+                ColumnLayout {
+                    id: textTest
+                    anchors.fill: parent
+                    anchors.margins: 18
+                    spacing: 9
+                    RowLayout {
+                        spacing: 9
+                        Glyph { name: "text"; Layout.preferredWidth: 20; Layout.preferredHeight: 20 }
+                        Text { text: "Проверка команды"; color: Theme.text; font.family: Theme.displayFont; font.pixelSize: 19; font.weight: Font.DemiBold }
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: "Введите фразу, чтобы выполнить связанную команду."
+                        color: Theme.muted
+                        font.family: Theme.bodyFont
+                        font.pixelSize: 13
+                        wrapMode: Text.Wrap
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        Layout.topMargin: 5
+                        spacing: 8
+                        UiField {
+                            id: typed
+                            objectName: "textCommand"
+                            Layout.fillWidth: true
+                            placeholderText: "Введите фразу"
+                            Accessible.name: "Фраза для проверки"
+                            enabled: page.backend.available
+                            onAccepted: if (text.trim().length > 0) page.backend.testText(text)
+                        }
+                        UiButton {
+                            objectName: "testButton"
+                            text: "Проверить"
+                            enabled: page.backend.available && typed.text.trim().length > 0
+                            onClicked: page.backend.testText(typed.text)
+                        }
+                    }
+                    Item { Layout.fillHeight: true }
+                }
+            }
+            Panel {
+                Layout.fillWidth: true
+                Layout.preferredWidth: 1
+                Layout.fillHeight: true
+                implicitHeight: recent.implicitHeight + 36
+                ColumnLayout {
+                    id: recent
+                    anchors.fill: parent
+                    anchors.margins: 18
+                    spacing: 8
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 9
+                        Glyph { name: "journal"; Layout.preferredWidth: 20; Layout.preferredHeight: 20 }
+                        Text { Layout.fillWidth: true; text: "Последнее событие"; color: Theme.text; font.family: Theme.displayFont; font.pixelSize: 19; font.weight: Font.DemiBold; elide: Text.ElideRight }
+                    }
+                    Badge {
+                        visible: page.hasEvent
+                        label: page.event.outcomeLabel || ""
+                        ink: Theme.outcomeColor(page.event.outcome)
+                    }
+                    Text {
+                        Layout.fillWidth: true
+                        text: page.hasEvent ? (page.event.text ? "«" + page.event.text + "» · " : "") + page.event.message
+                                            : "Здесь появится результат записи или проверки команды."
+                        color: Theme.muted
+                        font.family: Theme.bodyFont
+                        font.pixelSize: 13
+                        wrapMode: Text.Wrap
+                        maximumLineCount: 3
+                        elide: Text.ElideRight
+                    }
+                    UiButton {
+                        visible: page.hasEvent
+                        text: "Открыть журнал"
+                        iconName: "arrow"
+                        buttonHeight: 34
+                        onClicked: page.openJournal()
+                    }
+                    Item { Layout.fillHeight: true }
+                }
+            }
+        }
+    }
+}

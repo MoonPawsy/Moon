@@ -1,0 +1,1 @@
+"""Moon desktop voice assistant."""
