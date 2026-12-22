@@ -6,7 +6,8 @@ Canvas {
     property real time: 0
     readonly property bool recording: ["recording", "auto_recording"].includes(activity)
     readonly property bool processing: ["starting", "finishing", "loading", "recognizing", "executing", "closing",
-                                        "wake_loading", "wake_starting", "wake_prompt"].includes(activity)
+                                        "wake_loading", "wake_starting", "wake_prompt", "asking", "tts_loading",
+                                        "synthesizing", "speaking", "stopping"].includes(activity)
     readonly property color accent: ["error", "wake_error"].includes(activity) ? "#fb819c"
                                     : recording ? "#ea91ff"
                                     : processing ? "#98abff" : "#a681ff"

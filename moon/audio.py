@@ -2,6 +2,8 @@ import io
 import json
 import wave
 from collections import Counter
+from dataclasses import dataclass
+from itertools import count
 
 
 MAX_RECORDING_SECONDS = 30
@@ -34,7 +36,7 @@ def input_devices(refresh: bool = False) -> list[dict]:
     return devices
 
 
-def open_input(device_id: str, receive, interrupted, *, block_ms: int = 0):
+def _input_index(device_id: str):
     import sounddevice as sd
 
     devices = input_devices()
@@ -46,6 +48,13 @@ def open_input(device_id: str, receive, interrupted, *, block_ms: int = 0):
         if selected is None:
             raise RuntimeError("Выбранный микрофон недоступен. Выберите другой в настройках.")
         index = selected["index"]
+    return index
+
+
+def open_input(device_id: str, receive, interrupted, *, block_ms: int = 0):
+    import sounddevice as sd
+
+    index = _input_index(device_id)
     try:
         info = sd.query_devices(index, "input")
     except sd.PortAudioError as exc:
@@ -66,6 +75,68 @@ def open_input(device_id: str, receive, interrupted, *, block_ms: int = 0):
         blocksize=round(rate * block_ms / 1000), callback=receive, finished_callback=finished,
     )
     return stream, rate, channels
+
+
+@dataclass(frozen=True)
+class DuplexFormat:
+    device: tuple[int, int]
+    rate: int
+    channels: tuple[int, int]
+    host: str
+    extra_settings: tuple | None = None
+
+
+class PlaybackAttempt:
+    _ids = count(1)
+
+    def __init__(self):
+        self.id = next(self._ids)
+        self.active = True
+        self.first_output_at = None
+        self.mode = "output_only"
+
+
+def duplex_format(device_id: str) -> DuplexFormat:
+    import sounddevice as sd
+
+    input_index = _input_index(device_id)
+    if input_index is None:
+        input_index = sd.default.device[0]
+    output_index = sd.default.device[1]
+    microphone, speaker = sd.query_devices(input_index, "input"), sd.query_devices(output_index, "output")
+    host_index = microphone["hostapi"]
+    host = sd.query_hostapis(host_index)
+    if speaker["hostapi"] != host_index:
+        # Match the same Windows endpoint through the selected microphone's host API.
+        alternatives = [index for index in host["devices"] if
+                        (info := sd.query_devices(index))["max_output_channels"] and info["name"] == speaker["name"]]
+        if len(alternatives) != 1:
+            raise RuntimeError("У устройств ввода и вывода нет общего аудиоинтерфейса.")
+        output_index = alternatives[0]
+        speaker = sd.query_devices(output_index, "output")
+
+    settings = None
+    if host["name"] == "Windows WASAPI":
+        settings = (sd.WasapiSettings(auto_convert=True), sd.WasapiSettings(auto_convert=True))
+
+    def supported(check, device, count, rate, extra):
+        for channels in range(1, min(2, count) + 1):
+            try:
+                check(device=device, channels=channels, dtype="int16", samplerate=rate, extra_settings=extra)
+                return channels
+            except sd.PortAudioError:
+                continue
+        return None
+
+    for rate in dict.fromkeys(round(info["default_samplerate"]) for info in (microphone, speaker)):
+        input_channels = supported(sd.check_input_settings, input_index, microphone["max_input_channels"],
+                                   rate, settings[0] if settings else None)
+        output_channels = supported(sd.check_output_settings, output_index, speaker["max_output_channels"],
+                                    rate, settings[1] if settings else None)
+        if input_channels and output_channels:
+            return DuplexFormat((input_index, output_index), rate, (input_channels, output_channels),
+                                host["name"], settings)
+    raise RuntimeError("Устройства ввода и вывода не поддерживают общую частоту.")
 
 
 def wav_buffer(blocks: list[bytes], rate: int, channels: int) -> io.BytesIO:

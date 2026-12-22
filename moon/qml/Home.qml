@@ -14,6 +14,8 @@ PageScroll {
     readonly property bool problem: ["error", "wake_error"].includes(backend.state)
 
     function guidance() {
+        if (backend.stopListening)
+            return "Для остановки скажите «" + backend.stopPhrase + "» или нажмите кнопку."
         switch (backend.state) {
         case "starting": return "Открываем выбранное устройство ввода."
         case "wake_starting": return "Подключаем микрофон для голосовой активации."
@@ -26,6 +28,12 @@ PageScroll {
         case "finishing": return "Подготавливаем звук к распознаванию."
         case "loading": return "При первом запуске модель скачивается из интернета."
         case "recognizing": return "Преобразуем запись в текст."
+        case "asking": return "Локальная модель Ollama обрабатывает ваш вопрос."
+        case "tts_loading": return backend.speechStatus
+        case "synthesizing": return "Готовим голосовой ответ."
+        case "speaking": return "Прослушивание возобновится после ответа."
+        case "stopping": return "Завершаем генерацию и воспроизведение."
+        case "followup": return "Можно продолжить разговор без фразы активации. На ответ есть 8 секунд."
         case "executing": return "Запускаем действие для найденной команды."
         case "closing": return "Дожидаемся завершения текущей операции."
         case "error": return "Подробности доступны в последнем событии."
@@ -72,7 +80,7 @@ PageScroll {
                     Layout.alignment: Qt.AlignVCenter
                     spacing: 13
                     Badge {
-                        label: page.recording || page.autoRecording || page.backend.state === "listening"
+                        label: page.recording || page.autoRecording || ["listening", "followup"].includes(page.backend.state)
                                ? "Микрофон включён" : page.active ? "В процессе" : page.problem ? "Ошибка" : "В ожидании"
                         ink: page.recording || page.autoRecording ? "#efa5fa" : page.problem ? Theme.red : Theme.lavender
                     }
@@ -98,13 +106,15 @@ PageScroll {
                         objectName: "recordButton"
                         Layout.topMargin: 5
                         buttonHeight: 49
-                        text: page.recording ? "Остановить запись" : page.autoRecording ? "Начать ручную запись" : "Начать запись"
-                        iconName: page.recording ? "stop" : "mic"
+                        text: page.backend.canStopResponse ? "Остановить ответ"
+                              : page.recording ? "Остановить запись" : page.autoRecording ? "Начать ручную запись" : "Начать запись"
+                        iconName: page.recording || page.backend.canStopResponse ? "stop" : "mic"
                         variant: "primary"
-                        enabled: (page.backend.available && !page.backend.discovering) || page.recording
-                        onClicked: page.backend.toggleRecording()
+                        enabled: (page.backend.available && !page.backend.discovering) || page.recording || page.backend.canStopResponse
+                        onClicked: page.backend.canStopResponse ? page.backend.stopResponse() : page.backend.toggleRecording()
                     }
                     Text {
+                        visible: !page.backend.canStopResponse && page.backend.state !== "stopping"
                         text: page.recording ? "00:" + String(page.backend.seconds).padStart(2, "0") + " / 00:30"
                                              : "До 30 секунд на запись"
                         color: Theme.muted
@@ -131,11 +141,11 @@ PageScroll {
                     RowLayout {
                         spacing: 9
                         Glyph { name: "text"; Layout.preferredWidth: 20; Layout.preferredHeight: 20 }
-                        Text { text: "Проверка команды"; color: Theme.text; font.family: Theme.displayFont; font.pixelSize: 19; font.weight: Font.DemiBold }
+                        Text { text: "Команда или вопрос"; color: Theme.text; font.family: Theme.displayFont; font.pixelSize: 19; font.weight: Font.DemiBold }
                     }
                     Text {
                         Layout.fillWidth: true
-                        text: "Введите фразу, чтобы выполнить связанную команду."
+                        text: "Введите команду или напишите Лукасу."
                         color: Theme.muted
                         font.family: Theme.bodyFont
                         font.pixelSize: 13
@@ -149,14 +159,15 @@ PageScroll {
                             id: typed
                             objectName: "textCommand"
                             Layout.fillWidth: true
-                            placeholderText: "Введите фразу"
-                            Accessible.name: "Фраза для проверки"
+                            placeholderText: "Введите сообщение"
+                            Accessible.name: "Команда или вопрос"
+                            maximumLength: 2000
                             enabled: page.backend.available
                             onAccepted: if (text.trim().length > 0) page.backend.testText(text)
                         }
                         UiButton {
                             objectName: "testButton"
-                            text: "Проверить"
+                            text: "Отправить"
                             enabled: page.backend.available && typed.text.trim().length > 0
                             onClicked: page.backend.testText(typed.text)
                         }
@@ -189,6 +200,7 @@ PageScroll {
                         Layout.fillWidth: true
                         text: page.hasEvent ? (page.event.text ? "«" + page.event.text + "» · " : "") + page.event.message
                                             : "Здесь появится результат записи или проверки команды."
+                        textFormat: Text.PlainText
                         color: Theme.muted
                         font.family: Theme.bodyFont
                         font.pixelSize: 13
@@ -198,14 +210,27 @@ PageScroll {
                     }
                     UiButton {
                         visible: page.hasEvent
-                        text: "Открыть журнал"
+                        text: page.event.outcome === "answer" && page.backend.dialogue.length ? "Открыть диалог" : "Открыть журнал"
                         iconName: "arrow"
                         buttonHeight: 34
-                        onClicked: page.openJournal()
+                        onClicked: {
+                            if (page.event.outcome === "answer" && page.backend.dialogue.length) {
+                                page.contentItem.contentY = Math.max(0, Math.min(dialoguePanel.y,
+                                                                                page.contentHeight - page.availableHeight))
+                            } else {
+                                page.openJournal()
+                            }
+                        }
                     }
                     Item { Layout.fillHeight: true }
                 }
             }
+        }
+        DialoguePanel {
+            id: dialoguePanel
+            Layout.fillWidth: true
+            visible: page.backend.dialogue.length > 0
+            backend: page.backend
         }
     }
 }

@@ -4,7 +4,9 @@ from PySide6.QtCore import QObject, Qt, Signal, Slot
 
 from .actions import execute_action
 from .audio import Recorder, input_devices
+from .echo import PlaybackReference
 from .listener import WakeListener
+from .ollama import OllamaClient
 from .recognition import Recognizer
 
 
@@ -17,14 +19,16 @@ class Worker(QObject):
     action_done = Signal(bool, str)
     stream_finished = Signal(int)
     stopped = Signal()
+    speech_requested = Signal(str, str, str, int, str)
 
-    def __init__(self, cache: Path):
+    def __init__(self, cache: Path, playback: PlaybackReference | None = None):
         super().__init__()
         self.recorder = None
         self.recording_id = 0
         self.discovered = False
         self.recognizer = Recognizer(cache)
-        self.wake = WakeListener(cache, self)
+        self.wake = WakeListener(cache, self, playback if playback is not None else PlaybackReference())
+        self.ollama = OllamaClient(self)
         self.stream_finished.connect(self._stream_finished, Qt.ConnectionType.QueuedConnection)
 
     @Slot()
@@ -106,6 +110,10 @@ class Worker(QObject):
         else:
             self.action_done.emit(True, message)
 
+    @Slot(str, str, str, int, str)
+    def queue_speech(self, text, voice, rate, volume, emotion):
+        self.speech_requested.emit(text, voice, rate, volume, emotion)
+
     def _discard_recording(self):
         if self.recorder is not None:
             recorder, self.recorder = self.recorder, None
@@ -116,6 +124,7 @@ class Worker(QObject):
 
     @Slot()
     def shutdown(self):
+        self.ollama.close()
         self.wake.stop()
         self._discard_recording()
         self.stopped.emit()

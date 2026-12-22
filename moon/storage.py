@@ -26,7 +26,8 @@ class Store:
                     name TEXT NOT NULL,
                     kind TEXT NOT NULL CHECK (kind IN ('program','website','file','folder')),
                     target TEXT NOT NULL,
-                    enabled INTEGER NOT NULL CHECK (enabled IN (0,1))
+                    enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
+                    response TEXT NOT NULL DEFAULT ''
                 );
                 CREATE TABLE IF NOT EXISTS phrases (
                     normalized TEXT PRIMARY KEY NOT NULL,
@@ -49,6 +50,11 @@ class Store:
                     message TEXT NOT NULL
                 );
             """)
+            with self.db:
+                self.db.execute("BEGIN IMMEDIATE")
+                columns = self.db.execute("PRAGMA table_info(commands)")
+                if all(column["name"] != "response" for column in columns):
+                    self.db.execute("ALTER TABLE commands ADD COLUMN response TEXT NOT NULL DEFAULT ''")
         except sqlite3.Error:
             self.db.close()
             raise
@@ -61,7 +67,7 @@ class Store:
             "SELECT text FROM phrases WHERE command_id = ? ORDER BY position", (row["id"],)
         )
         return Command(row["id"], row["name"], row["kind"], row["target"],
-                       tuple(phrase["text"] for phrase in phrases), bool(row["enabled"]))
+                       tuple(phrase["text"] for phrase in phrases), bool(row["enabled"]), row["response"])
 
     def commands(self) -> list[Command]:
         rows = self.db.execute("SELECT * FROM commands ORDER BY id DESC")
@@ -76,16 +82,16 @@ class Store:
         return self._command(row) if row else None
 
     def save(self, command: Command) -> int:
-        values = (command.name, command.kind, command.target, int(command.enabled))
+        values = (command.name, command.kind, command.target, int(command.enabled), command.response)
         with self.db:
             if command.id is None:
                 command_id = self.db.execute(
-                    "INSERT INTO commands (name, kind, target, enabled) VALUES (?, ?, ?, ?)", values
+                    "INSERT INTO commands (name, kind, target, enabled, response) VALUES (?, ?, ?, ?, ?)", values
                 ).lastrowid
             else:
                 command_id = command.id
                 updated = self.db.execute(
-                    "UPDATE commands SET name=?, kind=?, target=?, enabled=? WHERE id=?",
+                    "UPDATE commands SET name=?, kind=?, target=?, enabled=?, response=? WHERE id=?",
                     (*values, command_id),
                 )
                 if updated.rowcount == 0:

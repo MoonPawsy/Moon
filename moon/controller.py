@@ -1,3 +1,4 @@
+import logging
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -7,9 +8,14 @@ from PySide6.QtCore import QElapsedTimer, QObject, Property, QThread, QTimer, QU
 from .actions import validate_target
 from .audio import MAX_RECORDING_SECONDS
 from .commands import ACTION_LABELS, Command, CommandError, normalize_phrase
+from .dialogs import EMOTIONS
+from .echo import PlaybackReference
+from .ollama import DEFAULT_OLLAMA_MODEL, DEFAULT_PERSONALITY, MAX_TURNS
 from .recognition import MODELS
 from .storage import Store
-from .wake import DEFAULT_WAKE_PHRASE, parse_wake_phrase
+from .speech_worker import SpeechWorker
+from .tts import DEFAULT_VOICE, PREVIEW, RATES, VOICES
+from .wake import DEFAULT_STOP_PHRASE, DEFAULT_WAKE_PHRASE, parse_wake_phrase
 from .worker import Worker
 
 
@@ -29,12 +35,19 @@ STATE_LABELS = {
     "wake_prompt": "Фраза активации распознана",
     "auto_recording": "Запись команды",
     "wake_error": "Прослушивание прервано",
+    "asking": "Лукас готовит ответ",
+    "tts_loading": "Загрузка Dialogs-RU",
+    "synthesizing": "Подготовка озвучивания",
+    "speaking": "Лукас отвечает",
+    "stopping": "Останавливаем ответ",
+    "followup": "Диалог продолжается",
 }
 OUTCOME_LABELS = {
     "done": "Выполнено", "unmatched": "Нет совпадения",
-    "empty": "Нет речи", "error": "Ошибка",
+    "empty": "Нет речи", "error": "Ошибка", "answer": "Ответ Лукаса",
 }
 PAGE_SIZE = 50
+RESPONSE_STATES = {"asking", "tts_loading", "synthesizing", "speaking"}
 
 
 class Controller(QObject):
@@ -47,14 +60,22 @@ class Controller(QObject):
     closeReady = Signal()
     activationChanged = Signal()
     activationStatusChanged = Signal()
+    dialogueChanged = Signal()
+    ollamaChanged = Signal()
+    speechSettingsChanged = Signal()
+    speechStatusChanged = Signal()
 
     _discover = Signal()
     _start = Signal(str)
     _finish = Signal(str)
     _select_model = Signal(str)
     _execute = Signal(object)
-    _wake_config = Signal(bool, bool, str, str, int)
+    _wake_config = Signal(bool, bool, str, str, int, bool, str)
     _transcribe = Signal(object, str)
+    _get_ollama_models = Signal()
+    _ask = Signal(str, str, list, str)
+    _speak = Signal(str, str, str, int, str)
+    _cancel_chat = Signal()
     _shutdown = Signal()
 
     def __init__(self, store: Store, directory: Path):
@@ -72,9 +93,34 @@ class Controller(QObject):
         self._device_id = store.setting("microphone", "")
         self._wake_enabled = store.setting("wake_enabled", "0") == "1"
         self._wake_phrase = store.setting("wake_phrase", DEFAULT_WAKE_PHRASE)
+        self._stop_phrase = store.setting("stop_phrase", DEFAULT_STOP_PHRASE)
         self._wake_revision = 0
         self._wake_state = "off"
         self._wake_message = ""
+        self._ollama_model = store.setting("ollama_model", DEFAULT_OLLAMA_MODEL)
+        self._personality = store.setting("personality", DEFAULT_PERSONALITY)
+        self._ollama_models = []
+        self._ollama_loading = False
+        self._ollama_error = ""
+        self._dialogue = []
+        self._question = None
+        self._followup_enabled = store.setting("followup", "0") == "1"
+        self._followup_next = False
+        self._following = False
+        stored_voice = store.setting("tts_voice", DEFAULT_VOICE)
+        voice = stored_voice if stored_voice in VOICES else DEFAULT_VOICE
+        if voice != stored_voice:
+            store.set_setting("tts_voice", voice)
+        self._speech_settings = {
+            "enabled": store.setting("tts_enabled", "1"),
+            "voice": voice,
+            "rate": store.setting("tts_rate", "medium"),
+            "volume": store.setting("tts_volume", "85"),
+            "emotion": store.setting("tts_emotion", "neutral"),
+        }
+        self._tts_state = "unloaded"
+        self._tts_error = ""
+        self._after_speech = None
         self._devices = []
         self._device_error = ""
         self._discovering = False
@@ -88,9 +134,14 @@ class Controller(QObject):
         self._refresh_commands()
         self._refresh_journal()
 
+        playback = PlaybackReference()
+        self._workers_left = 2
         self.thread = QThread(self)
-        self.worker = Worker(directory / "models")
+        self.speech_thread = QThread(self)
+        self.worker = Worker(directory / "models", playback)
+        self.speech_worker = SpeechWorker(directory / "models", playback)
         self.worker.moveToThread(self.thread)
+        self.speech_worker.moveToThread(self.speech_thread)
         self._discover.connect(self.worker.discover)
         self._start.connect(self.worker.start)
         self._finish.connect(self.worker.finish)
@@ -98,7 +149,14 @@ class Controller(QObject):
         self._execute.connect(self.worker.execute)
         self._wake_config.connect(self.worker.wake.configure)
         self._transcribe.connect(self.worker.transcribe)
+        self._get_ollama_models.connect(self.worker.ollama.list_models)
+        self._ask.connect(self.worker.ollama.ask)
+        self._cancel_chat.connect(self.worker.ollama.cancel_chat)
+        self._speak.connect(self.worker.queue_speech)
+        self.worker.speech_requested.connect(self.speech_worker.speak)
+        self.speech_worker.playback_route.connect(self.worker.wake.prepare_playback)
         self._shutdown.connect(self.worker.shutdown)
+        self._shutdown.connect(self.speech_worker.shutdown)
         self.worker.phase.connect(self._set_state)
         self.worker.devices_found.connect(self._update_devices)
         self.worker.model_changed.connect(self._update_model)
@@ -107,10 +165,21 @@ class Controller(QObject):
         self.worker.action_done.connect(self._action_result)
         self.worker.wake.status.connect(self._update_wake)
         self.worker.wake.captured.connect(self._wake_captured)
+        self.worker.wake.interrupted.connect(self._voice_interrupt)
+        self.worker.ollama.models_found.connect(self._update_ollama_models)
+        self.worker.ollama.answered.connect(self._ollama_answer)
+        self.worker.ollama.cancelled.connect(self._chat_cancelled)
+        self.speech_worker.phase.connect(self._speech_phase)
+        self.speech_worker.tts_changed.connect(self._update_tts)
+        self.speech_worker.tts_done.connect(self._speech_done)
         self.worker.stopped.connect(self.thread.quit)
         self.thread.finished.connect(self.worker.deleteLater)
         self.thread.finished.connect(self._closed)
+        self.speech_worker.stopped.connect(self.speech_thread.quit)
+        self.speech_thread.finished.connect(self.speech_worker.deleteLater)
+        self.speech_thread.finished.connect(self._closed)
         self.thread.start()
+        self.speech_thread.start()
         self.refreshDevices()
 
     @Property(str, notify=statusChanged)
@@ -135,6 +204,18 @@ class Controller(QObject):
     def activationPhrase(self):
         return self._wake_phrase
 
+    @Property(str, notify=activationChanged)
+    def stopPhrase(self):
+        return self._stop_phrase
+
+    @Property(bool, notify=statusChanged)
+    def canStopResponse(self):
+        return self._state in RESPONSE_STATES
+
+    @Property(bool, notify=statusChanged)
+    def stopListening(self):
+        return self.canStopResponse and self._wake_state == "stop_listening"
+
     @Property(str, notify=activationStatusChanged)
     def activationStatus(self):
         if self._wake_message:
@@ -147,12 +228,23 @@ class Controller(QObject):
             "listening": "Микрофон включён. Ожидание фразы активации.",
             "wake_prompt": "Фраза активации распознана",
             "auto_recording": "Запись команды. Пауза в речи завершает запись.",
+            "followup": "Микрофон включён. Можно продолжить без фразы активации.",
             "wake_error": "Прослушивание прервано",
+            "stop_loading": "Vosk готовится распознавать фразу остановки.",
+            "stop_starting": "Подключение микрофона для голосовой остановки.",
+            "stop_listening": "Микрофон распознаёт только фразу остановки.",
+            "stop_error": "Голосовая остановка временно недоступна.",
         }[self._wake_state]
 
     def _sync_wake(self):
-        self._wake_config.emit(self._wake_enabled, self.available and not self._discovering,
-                               self._wake_phrase, self._device_id, self._wake_revision)
+        active = self.available and not self._discovering
+        followup = self._followup_next and active and self._wake_enabled
+        self._followup_next = False
+        if followup:
+            self._following = True
+        stop_phrase = self._stop_phrase if self.canStopResponse and not self._discovering else ""
+        self._wake_config.emit(self._wake_enabled, active, self._wake_phrase, self._device_id,
+                               self._wake_revision, followup, stop_phrase)
 
     @Slot(bool)
     def setActivationEnabled(self, enabled):
@@ -164,6 +256,7 @@ class Controller(QObject):
             self._set_feedback(f"Не удалось сохранить настройку активации. {exc}")
         else:
             self._wake_enabled = enabled
+            self._following = False
             self._wake_revision += 1
             self._sync_wake()
         self.activationChanged.emit()
@@ -185,9 +278,54 @@ class Controller(QObject):
         self._sync_wake()
         return ""
 
+    @Slot(str, result=str)
+    def setStopPhrase(self, phrase):
+        try:
+            phrase = parse_wake_phrase(phrase) if phrase.strip() else ""
+            self.store.set_setting("stop_phrase", phrase)
+        except ValueError as exc:
+            return str(exc)
+        except sqlite3.Error as exc:
+            return f"Не удалось сохранить фразу остановки. {exc}"
+        if phrase != self._stop_phrase:
+            self._stop_phrase = phrase
+            self._wake_revision += 1
+            self.activationChanged.emit()
+            self._sync_wake()
+        return ""
+
+    @Slot(int)
+    def _voice_interrupt(self, revision):
+        logger = logging.getLogger("moon.interrupt")
+        if revision != self._wake_revision or not self.canStopResponse:
+            logger.info("stop_phrase_ignored session=%d current_session=%d state=%s",
+                        revision, self._wake_revision, self._state)
+        else:
+            logger.info("stop_phrase_accepted session=%d state=%s", revision, self._state)
+            self.stopResponse()
+
+    @Slot()
+    def stopResponse(self):
+        if not self.canStopResponse:
+            return
+        chat = self._state == "asking"
+        self._question = None
+        self._followup_next = False
+        self.speech_worker.cancel_speech.set()
+        self._set_state("stopping")
+        if chat:
+            self._cancel_chat.emit()
+
+    @Slot()
+    def _chat_cancelled(self):
+        if self._state == "stopping":
+            self._finish_turn("idle")
+
     @Slot(int, str, str)
     def _update_wake(self, revision, state, message):
         if revision == self._wake_revision and self._state != "closing":
+            if state in {"off", "listening", "wake_error"}:
+                self._following = False
             self._wake_state, self._wake_message = state, message
             self.activationStatusChanged.emit()
             self.statusChanged.emit()
@@ -197,11 +335,195 @@ class Controller(QObject):
         if (revision != self._wake_revision or not self._wake_enabled or
                 not self.available or self._discovering):
             return
+        self._following = False
         self._set_state("finishing")
         if audio is None:
             self._voice_result("")
         else:
             self._transcribe.emit(audio, self._preferences_model)
+
+    @Property("QVariantList", notify=dialogueChanged)
+    def dialogue(self):
+        return self._dialogue
+
+    @Property("QVariantList", notify=ollamaChanged)
+    def ollamaOptions(self):
+        names = list(self._ollama_models)
+        if self._ollama_model not in names:
+            names.insert(0, self._ollama_model)
+        return [{"id": name, "label": name} for name in names]
+
+    @Property(str, notify=ollamaChanged)
+    def ollamaModel(self):
+        return self._ollama_model
+
+    @Property(str, notify=ollamaChanged)
+    def ollamaStatus(self):
+        if self._ollama_loading:
+            return "Проверка локальных моделей…"
+        if self._ollama_error:
+            return self._ollama_error
+        if self._ollama_model not in self._ollama_models:
+            return "Загрузите модель в Ollama и обновите список."
+        return "Локальная модель готова к запросу."
+
+    @Property(bool, notify=ollamaChanged)
+    def ollamaLoading(self):
+        return self._ollama_loading
+
+    @Property(str, notify=ollamaChanged)
+    def personality(self):
+        return self._personality
+
+    @Property(bool, notify=ollamaChanged)
+    def followupEnabled(self):
+        return self._followup_enabled
+
+    def _save_preference(self, key, value):
+        try:
+            self.store.set_setting(key, value)
+        except sqlite3.Error as exc:
+            self._set_feedback(f"Не удалось сохранить настройку. {exc}")
+            return False
+        return True
+
+    @Slot()
+    def refreshOllamaModels(self):
+        if not self._ollama_loading and self._state != "closing":
+            self._ollama_loading = True
+            self.ollamaChanged.emit()
+            self._get_ollama_models.emit()
+
+    @Slot(list, str)
+    def _update_ollama_models(self, models, error):
+        self._ollama_loading = False
+        self._ollama_models = models
+        self._ollama_error = error
+        self.ollamaChanged.emit()
+
+    @Slot(str)
+    def setOllamaModel(self, model):
+        if self.available and model in self._ollama_models and self._save_preference("ollama_model", model):
+            self._ollama_model = model
+            self._ollama_error = ""
+        self.ollamaChanged.emit()
+
+    @Slot(str, result=bool)
+    def setPersonality(self, text):
+        text = text.strip()
+        if len(text) > 1000 or not self._save_preference("personality", text):
+            return False
+        self._personality = text
+        self.ollamaChanged.emit()
+        return True
+
+    def _cancel_followup(self):
+        self._followup_next = False
+        if self._following:
+            self._following = False
+            self._wake_revision += 1
+            self._sync_wake()
+
+    @Slot(bool)
+    def setFollowupEnabled(self, enabled):
+        if self._save_preference("followup", "1" if enabled else "0"):
+            self._followup_enabled = enabled
+            if not enabled:
+                self._cancel_followup()
+        self.ollamaChanged.emit()
+
+    @Slot()
+    def clearDialogue(self):
+        if self.available:
+            self._dialogue = []
+            self._cancel_followup()
+            self.dialogueChanged.emit()
+
+    @Property("QVariantList", constant=True)
+    def voiceOptions(self):
+        return [{"id": key, "label": label} for key, label in VOICES.items()]
+
+    @Property("QVariantList", constant=True)
+    def speechRateOptions(self):
+        return [{"id": key, "label": label} for key, label in RATES.items()]
+
+    @Property("QVariantList", constant=True)
+    def speechEmotionOptions(self):
+        return [{"id": key, "label": label} for key, label in EMOTIONS.items()]
+
+    @Property(str, notify=speechSettingsChanged)
+    def speechEmotion(self):
+        return self._speech_settings["emotion"]
+
+    @Property(str, notify=speechSettingsChanged)
+    def speechVoice(self):
+        return self._speech_settings["voice"]
+
+    @Property(str, notify=speechSettingsChanged)
+    def speechRate(self):
+        return self._speech_settings["rate"]
+
+    @Property(int, notify=speechSettingsChanged)
+    def speechVolume(self):
+        return int(self._speech_settings["volume"])
+
+    @Property(bool, notify=speechSettingsChanged)
+    def speechEnabled(self):
+        return self._speech_settings["enabled"] == "1"
+
+    @Property(str, notify=speechStatusChanged)
+    def speechStatus(self):
+        return self._tts_error or {
+            "unloaded": "Dialogs-RU загрузится при первом озвучивании.",
+            "loading": "Загрузка модели Dialogs-RU VITS2…",
+            "ready": "Модель Dialogs-RU готова.",
+            "error": "Ошибка озвучивания.",
+        }[self._tts_state]
+
+    @Slot(str, str)
+    def setSpeechOption(self, key, value):
+        allowed = {"enabled": {"0", "1"}, "voice": VOICES, "rate": RATES, "emotion": EMOTIONS,
+                   "volume": {str(number) for number in range(101)}}
+        if value in allowed.get(key, ()) and self._save_preference("tts_" + key, value):
+            self._speech_settings[key] = value
+            if key == "enabled" and value == "0":
+                self.speech_worker.cancel_speech.set()
+        self.speechSettingsChanged.emit()
+
+    @Slot()
+    def previewVoice(self):
+        if self.available and not self._discovering and self.speechVolume:
+            self.clearFeedback()
+            self._begin_speech(PREVIEW, "idle", False)
+
+    def _begin_speech(self, text, end_state, followup):
+        self._after_speech = (end_state, followup)
+        self.speech_worker.cancel_speech.clear()
+        self._set_state("synthesizing")
+        self._speak.emit(text, self.speechVoice, self.speechRate, self.speechVolume, self.speechEmotion)
+
+    @Slot(str)
+    def _speech_phase(self, phase):
+        if self.canStopResponse:
+            self._set_state(phase)
+
+    @Slot(str, str)
+    def _update_tts(self, state, error):
+        self._tts_state, self._tts_error = state, error
+        self.speechStatusChanged.emit()
+
+    @Slot(str)
+    def _speech_done(self, error):
+        end_state, followup = self._after_speech
+        self._after_speech = None
+        if self._state == "closing":
+            return
+        if self._state == "stopping":
+            self._finish_turn("idle")
+            return
+        if error:
+            self._set_feedback(error)
+        self._finish_turn(end_state, followup)
 
     @Property(int, notify=secondsChanged)
     def seconds(self):
@@ -296,7 +618,10 @@ class Controller(QObject):
         if self._state == "closing":
             return
         was_available = self.available
+        was_stoppable = self.canStopResponse
         self._state = state
+        if not self.available:
+            self._following = False
         if state == "recording":
             self._seconds = 0
             self.secondsChanged.emit()
@@ -304,7 +629,9 @@ class Controller(QObject):
             self._timer.start()
         else:
             self._timer.stop()
-        if self.available != was_available:
+        if was_stoppable != self.canStopResponse:
+            self._wake_revision += 1
+        if self.available != was_available or was_stoppable != self.canStopResponse:
             self._sync_wake()
         self.statusChanged.emit()
 
@@ -383,17 +710,18 @@ class Controller(QObject):
         self._commands = [
             {"id": command.id, "name": command.name, "kind": command.kind,
              "action": ACTION_LABELS[command.kind], "enabled": command.enabled,
-             "target": command.target, "phrases": list(command.phrases)}
+             "target": command.target, "phrases": list(command.phrases), "response": command.response}
             for command in self.store.commands()
         ]
         self.commandsChanged.emit()
 
     @Slot(int, str, str, str, str, bool, result=str)
-    def saveCommand(self, command_id, name, kind, target, phrases, enabled):
+    @Slot(int, str, str, str, str, bool, str, result=str)
+    def saveCommand(self, command_id, name, kind, target, phrases, enabled, response=""):
         try:
             command = Command(
                 command_id or None, name.strip(), kind, validate_target(kind, target.strip()),
-                tuple(line.strip() for line in phrases.splitlines() if line.strip()), enabled,
+                tuple(line.strip() for line in phrases.splitlines() if line.strip()), enabled, response.strip(),
             )
             self.store.save(command)
             self._refresh_commands()
@@ -441,15 +769,22 @@ class Controller(QObject):
             except sqlite3.Error as exc:
                 self._set_feedback(f"Не удалось загрузить журнал. {exc}")
 
-    def _complete(self, source, text, name, outcome, message):
+    def _finish_turn(self, state, followup=False):
+        self._followup_next = followup and self._followup_enabled and self._wake_enabled
+        self._set_state(state)
+
+    def _complete(self, source, text, name, outcome, message, *, spoken="", followup=False):
+        end_state = "error" if outcome == "error" else "idle"
         try:
             self.store.log(source, text, name, outcome, message)
             self._refresh_journal()
         except sqlite3.Error as exc:
             self._set_feedback(f"{message} Не удалось обновить журнал. {exc}")
-            self._set_state("error")
+            end_state = "error"
+        if spoken and self.speechEnabled and self.speechVolume and self._state != "closing":
+            self._begin_speech(spoken, end_state, followup)
         else:
-            self._set_state("error" if outcome == "error" else "idle")
+            self._finish_turn(end_state, followup)
 
     def _dispatch(self, source, text):
         try:
@@ -458,9 +793,11 @@ class Controller(QObject):
             self._complete(source, text, "", "error", f"Не удалось найти команду. {exc}")
             return
         if command is None:
-            self._complete(source, text, "", "unmatched", "Среди включённых команд совпадений нет.")
+            self._question = (source, text)
+            self._set_state("asking")
+            self._ask.emit(self._ollama_model, self._personality, self._dialogue, text)
             return
-        self._pending = (source, text, command.name)
+        self._pending = (source, text, command.name, command.response)
         self._set_state("executing")
         self._execute.emit(command)
 
@@ -486,17 +823,38 @@ class Controller(QObject):
 
     @Slot(bool, str)
     def _action_result(self, succeeded, message):
-        source, text, name = self._pending
+        source, text, name, response = self._pending
         self._pending = None
-        self._complete(source, text, name, "done" if succeeded else "error", message)
+        spoken = response if succeeded else ""
+        if spoken:
+            message = f"{message} {spoken}"
+        self._complete(source, text, name, "done" if succeeded else "error", message, spoken=spoken)
+
+    @Slot(str, str)
+    def _ollama_answer(self, answer, error):
+        if self._state != "asking" or self._question is None:
+            return
+        source, question = self._question
+        self._question = None
+        self._ollama_error = error
+        self.ollamaChanged.emit()
+        if error:
+            self._complete(source, question, "", "unmatched", f"Команда не найдена. {error}")
+            return
+        self._dialogue = [*self._dialogue, {"question": question, "answer": answer}][-MAX_TURNS:]
+        self.dialogueChanged.emit()
+        self._complete(source, question, "", "answer", answer, spoken=answer, followup=source == "voice")
 
     @Slot()
     def shutdown(self):
         if self._state != "closing":
+            self.speech_worker.cancel_speech.set()
             self._set_state("closing")
             self._shutdown.emit()
 
     @Slot()
     def _closed(self):
-        self._can_close = True
-        self.closeReady.emit()
+        self._workers_left -= 1
+        if not self._workers_left:
+            self._can_close = True
+            self.closeReady.emit()

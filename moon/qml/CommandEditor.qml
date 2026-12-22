@@ -22,6 +22,7 @@ Dialog {
         actionType.currentIndex = Theme.indexFor(backend.actionOptions, command ? command.kind : "program")
         target.text = command ? command.target : ""
         phrases.text = command ? command.phrases.join("\n") : ""
+        spokenResponse.text = command ? command.response : ""
         enabledBox.checked = command ? command.enabled : true
         failure = ""
         open()
@@ -112,6 +113,14 @@ Dialog {
                 background: null
             }
         }
+        UiField {
+            id: spokenResponse
+            objectName: "commandResponse"
+            Layout.fillWidth: true
+            maximumLength: 500
+            Accessible.name: "Голосовой ответ команды"
+            placeholderText: "Голосовой ответ после выполнения (необязательно)"
+        }
         CheckBox { id: enabledBox; text: "Команда включена" }
         Text {
             Layout.fillWidth: true
@@ -132,7 +141,8 @@ Dialog {
                 variant: "primary"
                 onClicked: {
                     editor.failure = editor.backend.saveCommand(editor.commandId, commandName.text,
-                                                                editor.kind, target.text, phrases.text, enabledBox.checked)
+                                                                editor.kind, target.text, phrases.text,
+                                                                enabledBox.checked, spokenResponse.text)
                     if (!editor.failure) editor.close()
                 }
             }

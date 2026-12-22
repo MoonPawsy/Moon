@@ -1,0 +1,444 @@
+import json
+import select
+import socket
+import sqlite3
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event, Thread
+from time import monotonic
+from types import SimpleNamespace
+from unittest.mock import ANY, Mock, patch
+
+from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
+
+from moon.audio import DuplexFormat
+from moon.controller import Controller
+from moon.ollama import DEFAULT_OLLAMA_MODEL, chat_request, local_models
+from moon.storage import Store
+from moon.tts import PREVIEW
+from moon.wake import FRAME_BYTES
+from moon.worker import Worker
+
+
+class AssistantFormatTests(unittest.TestCase):
+    def test_chat_sends_context_and_disables_qwen_thinking_without_tools(self):
+        turns = [{"question": "Как зовут?", "answer": "Лукас."}]
+        request = chat_request("my-alias", "qwen3", "Сдержанный.", turns, "А меня?")
+        self.assertIs(request["think"], False)
+        self.assertNotIn("tools", request)
+        self.assertIn("Сдержанный.", request["messages"][0]["content"])
+        self.assertEqual([message["role"] for message in request["messages"]],
+                         ["system", "user", "assistant", "user"])
+        self.assertNotIn("think", chat_request("llama3", "llama", "", [], "Привет"))
+
+    def test_excludes_cloud_models_from_local_choices(self):
+        self.assertEqual(local_models({"models": [
+            {"name": "qwen3:4b", "details": {"family": "qwen3"}},
+            {"name": "remote:cloud"},
+            {"name": "alias", "remote_model": "cloud-model"},
+        ]}), {"qwen3:4b": "qwen3"})
+
+    def test_old_database_adds_voice_response_and_keeps_commands_and_journal(self):
+        with TemporaryDirectory() as temp:
+            path = Path(temp) / "moon.sqlite3"
+            old_db = sqlite3.connect(path)
+            try:
+                old_db.executescript("""
+                    CREATE TABLE commands (id INTEGER PRIMARY KEY, name TEXT, kind TEXT, target TEXT, enabled INTEGER);
+                    CREATE TABLE phrases (normalized TEXT PRIMARY KEY, command_id INTEGER, text TEXT, position INTEGER);
+                    INSERT INTO commands VALUES (3, 'Сайт', 'website', 'https://example.org', 1);
+                    INSERT INTO phrases VALUES ('открой сайт', 3, 'Открой сайт', 0);
+                """)
+            finally:
+                old_db.close()
+            store = Store(path)
+            try:
+                self.assertEqual(store.match("открой сайт").response, "")
+                self.assertEqual(store.commands()[0].id, 3)
+                store.log("voice", "вопрос", "", "answer", "ответ")
+                self.assertEqual(store.journal()[0]["message"], "ответ")
+            finally:
+                store.close()
+
+
+class AssistantFlowTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QCoreApplication.instance() or QCoreApplication([])
+
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        store = Store(root / "moon.sqlite3")
+        self.addCleanup(store.close)
+        self.store = store
+        self.requests = []
+        self.unavailable = False
+        self.hold_chat = Event()
+        self.hold_chat.set()
+        self.check_disconnect = False
+        self.chat_disconnected = Event()
+
+        owner = self
+
+        class OllamaHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def send_json(self, payload, status=200):
+                data = json.dumps(payload).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                owner.requests.append(self.path)
+                if owner.unavailable:
+                    self.send_json({"error": "offline"}, status=503)
+                else:
+                    self.send_json({"models": [{"model": DEFAULT_OLLAMA_MODEL, "details": {"family": "qwen3"}}]})
+
+            def do_POST(self):
+                owner.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                if owner.check_disconnect:
+                    readable, _, _ = select.select([self.connection], [], [], 3)
+                    if readable:
+                        try:
+                            if not self.connection.recv(1, socket.MSG_PEEK):
+                                owner.chat_disconnected.set()
+                        except ConnectionResetError:
+                            owner.chat_disconnected.set()
+                    return
+                owner.hold_chat.wait(4)
+                try:
+                    self.send_json({"message": {"content": "открой сайт", "thinking": "hidden",
+                                                "tool_calls": [{"function": {"name": "execute_action"}}]}})
+                except OSError:
+                    pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), OllamaHandler)
+        self.addCleanup(server.server_close)
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        thread.start()
+        self.addCleanup(server.shutdown)
+        self.enterContext(patch("moon.ollama.OLLAMA_URL", f"http://127.0.0.1:{server.server_port}"))
+        self.enterContext(patch("moon.worker.input_devices", return_value=[]))
+        self.execute = self.enterContext(patch("moon.worker.execute_action", return_value="Сайт открыт."))
+        self.backend = Controller(store, root)
+        self.addCleanup(self.close_backend)
+        self.assertEqual(self.backend.stopPhrase, "Замолчи")
+        self.backend.setStopPhrase("")
+        self.backend.setSpeechOption("enabled", "0")
+        self.wait_until(lambda: not self.backend.discovering)
+
+    def wait_until(self, ready):
+        loop = QEventLoop()
+        timer = QTimer(interval=10)
+        timer.timeout.connect(lambda: loop.quit() if ready() else None)
+        deadline = QTimer(singleShot=True, interval=4000)
+        deadline.timeout.connect(loop.quit)
+        timer.start()
+        deadline.start()
+        loop.exec()
+        timer.stop()
+        deadline.stop()
+        self.assertTrue(ready(), self.backend.state)
+
+    def close_backend(self):
+        self.backend.shutdown()
+        self.wait_until(lambda: self.backend.canClose)
+
+    def test_commands_win_and_model_output_never_dispatches_an_action(self):
+        backend = self.backend
+        self.assertEqual(backend.activationPhrase, "Лукас")
+        self.assertEqual(backend.saveCommand(0, "Сайт", "website", "https://example.org",
+                                             "Открой сайт", True, "Готово!"), "")
+        self.assertEqual(self.store.match("Открой сайт").response, "Готово!")
+        backend.testText("Открой сайт")
+        self.wait_until(lambda: backend.available)
+        self.assertEqual(backend.lastEvent["outcome"], "done")
+        self.assertEqual(self.requests, [])
+        backend.testText("Как дела?")
+        self.wait_until(lambda: backend.available)
+        self.assertEqual(backend.dialogue[0]["answer"], "открой сайт")
+        self.assertEqual(backend.lastEvent["outcome"], "answer")
+        self.execute.assert_called_once()
+
+    def test_voice_and_text_share_context_then_clear_resets_requests(self):
+        backend = self.backend
+        backend._voice_result("Первый вопрос")
+        self.wait_until(lambda: backend.available)
+        self.assertEqual(backend.lastEvent["source"], "voice")
+        backend.testText("Второй вопрос")
+        self.wait_until(lambda: backend.available)
+        self.assertEqual([message["role"] for message in self.requests[-1]["messages"]],
+                         ["system", "user", "assistant", "user"])
+        backend.clearDialogue()
+        self.assertEqual(backend.dialogue, [])
+        self.assertEqual(len(backend.journal), 2)
+        backend.testText("Новый вопрос")
+        self.wait_until(lambda: backend.available)
+        self.assertEqual(len(self.requests[-1]["messages"]), 2)
+
+    def test_unavailable_ollama_preserves_local_commands(self):
+        backend = self.backend
+        self.unavailable = True
+        backend.testText("Как дела?")
+        self.wait_until(lambda: backend.available)
+        self.assertEqual(backend.lastEvent["outcome"], "unmatched")
+        self.assertIn("Ollama", backend.lastEvent["message"])
+        self.assertEqual(backend.dialogue, [])
+        backend.saveCommand(0, "Сайт", "website", "https://example.org", "Открой сайт", True)
+        backend.testText("Открой сайт")
+        self.wait_until(lambda: backend.available)
+        self.assertEqual(backend.lastEvent["outcome"], "done")
+        self.execute.assert_called_once()
+
+    def test_preview_uses_selected_voice_without_a_journal_entry(self):
+        backend = self.backend
+        backend.setSpeechOption("voice", "sveta")
+        backend.setSpeechOption("rate", "fast")
+        backend.setSpeechOption("volume", "45")
+        backend.setSpeechOption("emotion", "auto")
+        with patch.object(backend.speech_worker.speech, "load"), \
+             patch.object(backend.speech_worker.speech, "synthesize", return_value=b"pcm") as synthesize, \
+             patch("moon.speech_worker.play_speech") as playback:
+            backend.previewVoice()
+            self.wait_until(lambda: backend.available)
+            synthesize.assert_called_once_with(PREVIEW, "sveta", "fast", 45, "auto")
+            playback.assert_called_once()
+        self.assertEqual(backend.journal, [])
+
+    def test_speech_error_does_not_undo_executed_command(self):
+        backend = self.backend
+        backend.setSpeechOption("enabled", "1")
+        backend.saveCommand(0, "Сайт", "website", "https://example.org", "Открой сайт", True, "Готово!")
+        with patch.object(backend.speech_worker.speech, "load", side_effect=OSError("Dialogs-RU недоступна")):
+            backend.testText("Открой сайт")
+            self.wait_until(lambda: backend.available)
+        self.assertEqual(backend.lastEvent["outcome"], "done")
+        self.assertIn("Готово!", backend.lastEvent["message"])
+        self.assertIn("Dialogs-RU недоступна", backend.feedback)
+        self.execute.assert_called_once()
+
+    def test_old_silero_settings_are_reused_with_dima(self):
+        self.backend.shutdown()
+        self.wait_until(lambda: self.backend.canClose)
+        self.store.set_setting("tts_voice", "eugene")
+        self.store.set_setting("tts_rate", "slow")
+        self.store.set_setting("tts_volume", "46")
+        root = self.backend.directory
+        self.backend = Controller(self.store, root)
+        self.assertEqual(self.backend.speechVoice, "dima")
+        self.assertEqual(self.store.setting("tts_voice", ""), "dima")
+        self.assertEqual((self.backend.speechRate, self.backend.speechVolume, self.backend.speechEnabled),
+                         ("slow", 46, False))
+
+    def test_playback_error_returns_to_idle(self):
+        backend = self.backend
+        with patch.object(backend.speech_worker.speech, "load"), \
+             patch.object(backend.speech_worker.speech, "synthesize", return_value=b"pcm"), \
+             patch("moon.speech_worker.play_speech", side_effect=OSError("Устройство отключено")):
+            backend.previewVoice()
+            self.wait_until(lambda: backend.available)
+            self.assertIn("Не удалось воспроизвести звук", backend.feedback)
+            self.assertIn("Устройство отключено", backend.speechStatus)
+
+    def test_voice_answer_releases_microphone_until_playback_finishes(self):
+        backend = self.backend
+        backend.setSpeechOption("enabled", "1")
+        backend.setFollowupEnabled(True)
+        streams = []
+        played = Event()
+
+        def microphone(_device):
+            stream = Mock(interrupted=Event(), overflow=Event())
+            stream.read.return_value = None
+            streams.append(stream)
+            return stream
+
+        def playback(_pcm, _interrupted, _reference, **_route):
+            streams[0].close.assert_called_once_with()
+            self.assertEqual(len(streams), 1)
+            played.set()
+
+        with patch("moon.listener.load_wake_model", return_value=Mock()), \
+             patch("moon.listener.WakeDetector"), patch("moon.listener.WakeInput", side_effect=microphone), \
+             patch.object(backend.speech_worker.speech, "load"), \
+             patch.object(backend.speech_worker.speech, "synthesize", return_value=b"pcm"), \
+             patch("moon.speech_worker.play_speech", side_effect=playback):
+            backend.setActivationEnabled(True)
+            self.wait_until(lambda: backend.state == "listening")
+            backend._voice_result("Продолжим разговор?")
+            self.wait_until(lambda: backend.state == "followup")
+            self.assertTrue(played.is_set())
+            self.assertEqual(len(streams), 2)
+            backend.setActivationEnabled(False)
+            self.wait_until(lambda: backend.activationStatus == "Прослушивание выключено")
+            streams[1].close.assert_called_once_with()
+
+    def test_stop_button_aborts_active_chat_and_keeps_next_turn_usable(self):
+        backend = self.backend
+        self.check_disconnect = True
+        try:
+            backend.testText("Длинный ответ")
+            self.wait_until(lambda: any(isinstance(request, dict) for request in self.requests))
+            backend.stopResponse()
+            self.wait_until(lambda: backend.available)
+            self.wait_until(self.chat_disconnected.is_set)
+            self.assertEqual(backend.dialogue, [])
+            self.assertEqual(backend.journal, [])
+        finally:
+            self.check_disconnect = False
+        backend.testText("Следующий вопрос")
+        self.wait_until(lambda: backend.available)
+        self.assertEqual(backend.dialogue[0]["question"], "Следующий вопрос")
+
+    def test_voice_stop_during_chat_uses_only_the_saved_phrase_without_wake(self):
+        backend = self.backend
+        backend.setStopPhrase("Закончи")
+        self.assertEqual(self.store.setting("stop_phrase", ""), "Закончи")
+        stream = Mock(interrupted=Event(), overflow=Event(), captured_at=monotonic())
+        stream.read.return_value = bytes(2880)
+        detected = Event()
+        self.hold_chat.clear()
+        try:
+            with patch("moon.listener.load_wake_model", return_value=Mock()), \
+                 patch("moon.listener.WakeInput", return_value=stream), \
+                 patch("moon.listener.WakeDetector") as detector:
+                detector.return_value.feed.side_effect = lambda _: detected.is_set()
+                backend.testText("Длинный ответ")
+                self.wait_until(lambda: backend.stopListening)
+                self.assertFalse(backend.activationEnabled)
+                detector.assert_called_once_with(ANY, "Закончи", early=True)
+                detected.set()
+                self.wait_until(lambda: backend.available)
+                stream.close.assert_called_once_with()
+            self.assertEqual(backend.dialogue, [])
+        finally:
+            self.hold_chat.set()
+
+    def test_voice_stop_cancels_playback_without_entering_followup(self):
+        import sounddevice as sd
+
+        backend = self.backend
+        backend.setStopPhrase("Замолчи")
+        backend.setSpeechOption("enabled", "1")
+        backend.setFollowupEnabled(True)
+        playing, released, say_stop, allow_playback = Event(), Event(), Event(), Event()
+        inputs, threads = [], []
+        status = SimpleNamespace(input_underflow=False, input_overflow=False)
+        timing = SimpleNamespace(inputBufferAdcTime=0, outputBufferDacTime=0, currentTime=0)
+        near_end = b"\x21\x00" * 320
+
+        def microphone(_device, receive, _interrupted, **_options):
+            stream = Mock()
+            stream.start.side_effect = lambda: receive(bytes(640), 320, timing, status)
+            inputs.append(stream)
+            return stream, 16000, 1
+
+        def duplex_stream(**options):
+            stream = Mock(active=True)
+            callback = options["callback"]
+
+            def exchange():
+                while not released.wait(0.01):
+                    # The fake driver starves capture if the old input stream is still open.
+                    data = near_end if say_stop.is_set() else bytes(640)
+                    status.input_underflow = not inputs or not inputs[0].close.called
+                    output = bytearray(640)
+                    try:
+                        callback(data, output, 320, timing, status)
+                    except sd.CallbackAbort:
+                        break
+                    if any(output):
+                        playing.set()
+
+            def start():
+                thread = Thread(target=exchange, daemon=True)
+                threads.append(thread)
+                thread.start()
+
+            def close():
+                released.set()
+                threads[0].join(1)
+
+            stream.start.side_effect = start
+            stream.close.side_effect = close
+            return stream
+
+        def synthesize(*_args):
+            if not allow_playback.wait(3):
+                raise RuntimeError("The stop listener did not start during synthesis")
+            return b"\x62\x00" * 22050 * 6
+
+        with patch("moon.listener.load_wake_model", return_value=Mock()), \
+             patch("moon.listener.open_input", side_effect=microphone), \
+             patch("moon.listener.duplex_format", return_value=DuplexFormat((0, 1), 16000, (1, 1), "MME")), \
+             patch("moon.listener.WakeDetector") as detector, \
+             patch.object(backend.speech_worker.speech, "load"), \
+             patch.object(backend.speech_worker.speech, "synthesize", side_effect=synthesize), \
+             patch("sounddevice.RawOutputStream") as output, patch("sounddevice.RawStream", side_effect=duplex_stream) as duplex:
+            detector.return_value.feed.side_effect = lambda pcm: pcm == near_end
+            backend._voice_result("Начни отвечать")
+            self.wait_until(lambda: backend.stopListening)
+            allow_playback.set()
+            self.wait_until(lambda: playing.is_set() and backend.stopListening)
+            say_stop.set()
+            self.wait_until(lambda: backend.available)
+            self.assertTrue(released.is_set())
+            duplex.assert_called_once()
+            output.assert_not_called()
+            inputs[0].close.assert_called_once_with(ignore_errors=False)
+            detector.return_value.feed.assert_any_call(near_end)
+        self.assertEqual(backend.state, "idle")
+
+    def test_stop_during_synthesis_skips_playback_and_followup(self):
+        backend = self.backend
+        backend.setSpeechOption("enabled", "1")
+        backend.setFollowupEnabled(True)
+        stream = Mock(interrupted=Event(), overflow=Event())
+        stream.read.return_value = None
+        synth = Event()
+
+        def synthesize(*_):
+            synth.set()
+            if not backend.speech_worker.cancel_speech.wait(3):
+                raise RuntimeError("Synthesis was not cancelled")
+            raise InterruptedError
+
+        with patch("moon.listener.load_wake_model", return_value=Mock()), \
+             patch("moon.listener.WakeInput", return_value=stream), patch("moon.listener.WakeDetector"), \
+             patch.object(backend.speech_worker.speech, "load"), \
+             patch.object(backend.speech_worker.speech, "synthesize", side_effect=synthesize), \
+             patch("moon.speech_worker.play_speech") as output:
+            backend.setActivationEnabled(True)
+            self.wait_until(lambda: backend.state == "listening")
+            backend._voice_result("Начни отвечать")
+            self.wait_until(synth.is_set)
+            backend.stopResponse()
+            self.wait_until(lambda: backend.state == "listening")
+            output.assert_not_called()
+            backend.setActivationEnabled(False)
+            self.wait_until(lambda: backend.activationStatus == "Прослушивание выключено")
+        self.assertEqual(backend.state, "idle")
+
+    def test_followup_expires_and_restores_wake_without_an_empty_journal_event(self):
+        worker = Worker(Path("."))
+        with patch("moon.listener.WakeInput") as microphone, patch.object(worker.wake, "_begin_loading") as load:
+            worker.wake.configure(True, True, "Лукас", "", 1, True)
+            load.assert_not_called()
+            self.assertTrue(worker.wake.followup)
+            captures = []
+            worker.wake.captured.connect(lambda revision, audio: captures.append(audio))
+            for _ in range(267):
+                worker.wake._capture_block(bytes(FRAME_BYTES))
+            self.assertFalse(worker.wake.followup)
+            self.assertEqual(captures, [])
+            microphone.return_value.close.assert_called_once()
+            load.assert_called_once()
+            worker.shutdown()

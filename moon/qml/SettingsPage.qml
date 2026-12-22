@@ -13,7 +13,7 @@ PageScroll {
             Layout.fillWidth: true
             Layout.bottomMargin: 5
             title: "Настройки"
-            description: "Выберите микрофон и модель распознавания русской речи."
+            description: "Микрофон, распознавание, диалог и голос Лукаса."
         }
 
         Panel {
@@ -112,6 +112,38 @@ PageScroll {
                         onClicked: phrase.save()
                     }
                 }
+                Label { text: "Фраза остановки ответа"; color: Theme.muted }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    UiField {
+                        id: stopPhrase
+                        objectName: "stopPhrase"
+                        Layout.fillWidth: true
+                        Accessible.name: "Фраза остановки ответа"
+                        text: page.backend.stopPhrase
+                        placeholderText: "Голосовая остановка выключена"
+                        function save() {
+                            activation.error = page.backend.setStopPhrase(text)
+                            if (!activation.error) text = page.backend.stopPhrase
+                        }
+                        onAccepted: save()
+                        onTextEdited: activation.error = ""
+                    }
+                    UiButton {
+                        objectName: "saveStopPhrase"
+                        text: "Сохранить"
+                        enabled: stopPhrase.text !== page.backend.stopPhrase
+                        onClicked: stopPhrase.save()
+                    }
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: "Во время ответа микрофон слушает только эту фразу. Пустое поле отключает голосовую остановку."
+                    color: Theme.muted
+                    font.pixelSize: 13
+                    wrapMode: Text.Wrap
+                }
                 Text {
                     Layout.fillWidth: true
                     text: activation.error || page.backend.activationStatus
@@ -163,6 +195,11 @@ PageScroll {
                     wrapMode: Text.Wrap
                 }
             }
+        }
+
+        AssistantSettings {
+            Layout.fillWidth: true
+            backend: page.backend
         }
 
         Panel {

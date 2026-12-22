@@ -28,6 +28,7 @@ class Command:
     target: str
     phrases: tuple[str, ...]
     enabled: bool = True
+    response: str = ""
 
     def __post_init__(self):
         if not self.name.strip():
@@ -38,6 +39,8 @@ class Command:
             raise CommandError("Укажите адрес или путь для действия.")
         if not self.phrases:
             raise CommandError("Добавьте хотя бы одну голосовую фразу.")
+        if len(self.response) > 500:
+            raise CommandError("Голосовой ответ должен быть не длиннее 500 символов.")
         normalized = set()
         for phrase in self.phrases:
             key = normalize_phrase(phrase)

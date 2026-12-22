@@ -168,6 +168,7 @@ ApplicationWindow {
                             Layout.fillWidth: true
                             Layout.leftMargin: 6
                             text: window.backend.state === "closing" ? "Завершение работы. Дождитесь текущей операции." : window.backend.feedback
+                            textFormat: Text.PlainText
                             color: Theme.text
                             wrapMode: Text.Wrap
                         }

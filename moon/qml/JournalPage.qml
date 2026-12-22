@@ -72,6 +72,7 @@ PageScroll {
                         Layout.fillWidth: true
                         visible: text.length > 0
                         text: eventCard.modelData.text ? "«" + eventCard.modelData.text + "»" : ""
+                        textFormat: Text.PlainText
                         color: Theme.text
                         font.pixelSize: 17
                         font.weight: Font.DemiBold
@@ -80,6 +81,7 @@ PageScroll {
                     Text {
                         Layout.fillWidth: true
                         text: (eventCard.modelData.command_name ? eventCard.modelData.command_name + " · " : "") + eventCard.modelData.message
+                        textFormat: Text.PlainText
                         color: Theme.muted
                         font.pixelSize: 14
                         wrapMode: Text.Wrap

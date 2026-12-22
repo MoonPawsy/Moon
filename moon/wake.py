@@ -12,7 +12,8 @@ from zipfile import ZipFile
 from .audio import MAX_RECORDING_SECONDS, wav_buffer
 
 
-DEFAULT_WAKE_PHRASE = "Луна"
+DEFAULT_WAKE_PHRASE = "Лукас"
+DEFAULT_STOP_PHRASE = "Замолчи"
 MODEL_NAME = "vosk-model-small-ru-0.22"
 MODEL_URL = f"https://alphacephei.com/vosk/models/{MODEL_NAME}.zip"
 SAMPLE_RATE = 16000
@@ -60,7 +61,7 @@ def open_wake_model(path: Path):
 
 
 class WakeDetector:
-    def __init__(self, model, phrase: str):
+    def __init__(self, model, phrase: str, *, early=False):
         from vosk import KaldiRecognizer
 
         words = []
@@ -71,26 +72,58 @@ class WakeDetector:
                 raise ValueError(f"Слова «{word}» нет в словаре Vosk. Выберите другую фразу.")
             words.append(word)
         self.phrase = " ".join(words)
+        self.word_count = len(words)
+        self.early = early
+        self.stable = 0
+        self.decision = None
         grammar = json.dumps([self.phrase, "[unk]"], ensure_ascii=False)
         self.recognizer = KaldiRecognizer(model, SAMPLE_RATE, grammar)
         self.recognizer.SetWords(True)
+        if self.early:
+            self.recognizer.SetPartialWords(True)
 
     def feed(self, audio: bytes) -> bool:
-        if not self.recognizer.AcceptWaveform(audio):
-            return False
-        result = json.loads(self.recognizer.Result())
-        words = result.get("result", [])
-        return (result.get("text") == self.phrase and len(words) == len(self.phrase.split())
-                and all(word.get("conf", 0) >= 0.80 for word in words))
+        if self.recognizer.AcceptWaveform(audio):
+            self.stable = 0
+            result = json.loads(self.recognizer.Result())
+            reason, score = self._assess(result.get("text"), result.get("result", []), 0.80)
+            if self.early:
+                self.decision = ("final", reason, score, 0.80)
+            return reason == "accepted"
+        if self.early:
+            partial = json.loads(self.recognizer.PartialResult())
+            reason, score = self._assess(partial.get("partial"), partial.get("partial_result", []), 0.90)
+            self.stable = self.stable + 1 if reason == "accepted" else 0
+            if self.stable == 1:
+                reason = "waiting_for_stable_partial"
+            self.decision = ("partial", reason, score, 0.90)
+            return reason == "accepted"
+        return False
+
+    def _assess(self, text, words, confidence):
+        if not text:
+            return "no_candidate", None
+        if text != self.phrase:
+            return "different_phrase", None
+        if len(words) != self.word_count:
+            return "missing_word_confidence", None
+        score = min(word.get("conf", 0) for word in words)
+        return ("low_confidence" if score < confidence else "accepted"), score
 
 
-def serve_wake(phrase: str):
+def serve_wake(phrase: str, early=False):
     """Run Vosk from its model directory when the absolute path is incompatible."""
     try:
-        detector = WakeDetector(open_wake_model(Path(".")), phrase)
+        detector = WakeDetector(open_wake_model(Path(".")), phrase, early=early)
         print('{"ready": true}', flush=True)
+        last_decision = None
         while pcm := sys.stdin.buffer.read(FRAME_BYTES * 3):
-            if detector.feed(pcm):
+            matched = detector.feed(pcm)
+            decision = detector.decision
+            if decision is not None and decision[:2] != last_decision:
+                print(json.dumps({"decision": decision}), flush=True)
+                last_decision = decision[:2]
+            if matched:
                 print('{"activated": true}', flush=True)
     except Exception as exc:
         print(json.dumps({"error": str(exc)}), flush=True)
@@ -99,10 +132,11 @@ def serve_wake(phrase: str):
 class CommandCapture:
     """Collect a command from fixed 30 ms mono PCM frames."""
 
-    def __init__(self):
+    def __init__(self, wait_seconds: int = 5):
         from webrtcvad import Vad
 
         self.vad = Vad(2)
+        self.wait_ms = wait_seconds * 1000
         self.frames = 0
         self.voiced = 0
         self.silence = 0
@@ -120,7 +154,7 @@ class CommandCapture:
                 self.speaking = True
                 self.blocks.extend(self.pre_roll)
                 self.pre_roll.clear()
-            return not self.speaking and self.frames * FRAME_MS >= 5000
+            return not self.speaking and self.frames * FRAME_MS >= self.wait_ms
 
         self.blocks.append(frame)
         self.silence = 0 if speech else self.silence + 1
