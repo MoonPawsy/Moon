@@ -67,6 +67,14 @@ Canvas {
             c.strokeRect(3, 5, 18, 14)
             path([7, 9, 7, 9.2]); path([12, 9, 12, 9.2]); path([17, 9, 17, 9.2]); path([7, 14.5, 17, 14.5])
             break
+        case "hotkey":
+            path([3, 5, 21, 5, 21, 19, 3, 19, 3, 5]); path([7, 9, 7, 10]); path([12, 9, 12, 10]); path([17, 9, 17, 10])
+            path([8, 14.5, 16, 14.5])
+            break
+        case "volume":
+            path([3, 9, 7, 9, 12, 5, 12, 19, 7, 15, 3, 15, 3, 9]); path([16, 9, 18, 12, 16, 15]); path([19, 6, 22, 12, 19, 18])
+            break
+        case "media": path([7, 4, 20, 12, 7, 20, 7, 4]); break
         case "arrow": path([4, 12, 19, 12]); path([14, 7, 19, 12, 14, 17]); break
         case "chevron": path([7, 10, 12, 15, 17, 10]); break
         case "plus": path([5, 12, 19, 12]); path([12, 5, 12, 19]); break

@@ -3,7 +3,7 @@ import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .commands import Command, CommandError, normalize_phrase
+from .commands import MAX_DELAY_MS, Action, Command, CommandError, normalize_phrase
 
 
 def data_directory() -> Path:
@@ -20,14 +20,20 @@ class Store:
         try:
             self.db.row_factory = sqlite3.Row
             self.db.execute("PRAGMA foreign_keys = ON")
-            self.db.executescript("""
+            self.db.executescript(f"""
                 CREATE TABLE IF NOT EXISTS commands (
                     id INTEGER PRIMARY KEY,
                     name TEXT NOT NULL,
-                    kind TEXT NOT NULL CHECK (kind IN ('program','website','file','folder')),
-                    target TEXT NOT NULL,
                     enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
                     response TEXT NOT NULL DEFAULT ''
+                );
+                CREATE TABLE IF NOT EXISTS command_actions (
+                    command_id INTEGER NOT NULL REFERENCES commands(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL CHECK (position >= 0),
+                    kind TEXT NOT NULL,
+                    target TEXT NOT NULL,
+                    delay_ms INTEGER NOT NULL CHECK (delay_ms BETWEEN 0 AND {MAX_DELAY_MS}),
+                    PRIMARY KEY (command_id, position)
                 );
                 CREATE TABLE IF NOT EXISTS phrases (
                     normalized TEXT PRIMARY KEY NOT NULL,
@@ -52,9 +58,16 @@ class Store:
             """)
             with self.db:
                 self.db.execute("BEGIN IMMEDIATE")
-                columns = self.db.execute("PRAGMA table_info(commands)")
-                if all(column["name"] != "response" for column in columns):
+                columns = {column["name"] for column in self.db.execute("PRAGMA table_info(commands)")}
+                if "response" not in columns:
                     self.db.execute("ALTER TABLE commands ADD COLUMN response TEXT NOT NULL DEFAULT ''")
+                if "kind" in columns:
+                    self.db.execute("""
+                        INSERT INTO command_actions (command_id, position, kind, target, delay_ms)
+                        SELECT id, 0, kind, target, 0 FROM commands
+                    """)
+                    self.db.execute("ALTER TABLE commands DROP COLUMN kind")
+                    self.db.execute("ALTER TABLE commands DROP COLUMN target")
         except sqlite3.Error:
             self.db.close()
             raise
@@ -66,8 +79,11 @@ class Store:
         phrases = self.db.execute(
             "SELECT text FROM phrases WHERE command_id = ? ORDER BY position", (row["id"],)
         )
-        return Command(row["id"], row["name"], row["kind"], row["target"],
-                       tuple(phrase["text"] for phrase in phrases), bool(row["enabled"]), row["response"])
+        actions = self.db.execute(
+            "SELECT kind, target, delay_ms FROM command_actions WHERE command_id = ? ORDER BY position", (row["id"],)
+        )
+        return Command.from_actions(row["id"], row["name"], tuple(Action(*action) for action in actions),
+                                    tuple(phrase["text"] for phrase in phrases), bool(row["enabled"]), row["response"])
 
     def commands(self) -> list[Command]:
         rows = self.db.execute("SELECT * FROM commands ORDER BY id DESC")
@@ -82,21 +98,26 @@ class Store:
         return self._command(row) if row else None
 
     def save(self, command: Command) -> int:
-        values = (command.name, command.kind, command.target, int(command.enabled), command.response)
+        values = (command.name, int(command.enabled), command.response)
         with self.db:
             if command.id is None:
                 command_id = self.db.execute(
-                    "INSERT INTO commands (name, kind, target, enabled, response) VALUES (?, ?, ?, ?, ?)", values
+                    "INSERT INTO commands (name, enabled, response) VALUES (?, ?, ?)", values
                 ).lastrowid
             else:
                 command_id = command.id
                 updated = self.db.execute(
-                    "UPDATE commands SET name=?, kind=?, target=?, enabled=?, response=? WHERE id=?",
+                    "UPDATE commands SET name=?, enabled=?, response=? WHERE id=?",
                     (*values, command_id),
                 )
                 if updated.rowcount == 0:
                     raise CommandError("Команда больше не существует.")
                 self.db.execute("DELETE FROM phrases WHERE command_id=?", (command_id,))
+                self.db.execute("DELETE FROM command_actions WHERE command_id=?", (command_id,))
+            self.db.executemany("""
+                INSERT INTO command_actions (command_id, position, kind, target, delay_ms) VALUES (?, ?, ?, ?, ?)
+            """, ((command_id, index, action.kind, action.target, action.delay_ms)
+                  for index, action in enumerate(command.actions)))
             for index, phrase in enumerate(command.phrases):
                 inserted = self.db.execute("""
                     INSERT INTO phrases (normalized, command_id, text, position) VALUES (?, ?, ?, ?)

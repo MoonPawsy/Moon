@@ -60,7 +60,7 @@ PageScroll {
             PageHeader {
                 Layout.fillWidth: true
                 title: "Команды"
-                description: "Свяжите голосовые фразы с программами, сайтами, файлами и папками."
+                description: "Свяжите голосовую фразу с одним действием или их последовательностью."
             }
             UiButton {
                 objectName: "newCommand"
@@ -118,7 +118,12 @@ PageScroll {
                             Layout.preferredWidth: 39
                             Layout.preferredHeight: 39
                             radius: 10; color: "#2c2240"
-                            Glyph { anchors.centerIn: parent; name: card.modelData.kind; width: 19; height: 19 }
+                            Glyph {
+                                anchors.centerIn: parent
+                                name: card.modelData.actions.length > 1 ? "commands" : card.modelData.kind
+                                width: 19
+                                height: 19
+                            }
                         }
                         ColumnLayout {
                             Layout.fillWidth: true

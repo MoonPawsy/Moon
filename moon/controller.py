@@ -7,7 +7,7 @@ from PySide6.QtCore import QElapsedTimer, QObject, Property, QThread, QTimer, QU
 
 from .actions import validate_target
 from .audio import MAX_RECORDING_SECONDS
-from .commands import ACTION_LABELS, Command, CommandError, normalize_phrase
+from .commands import ACTION_LABELS, MAX_DELAY_MS, MEDIA_LABELS, VOLUME_LABELS, Action, Command, CommandError, normalize_phrase
 from .dialogs import EMOTIONS
 from .echo import PlaybackReference
 from .ollama import DEFAULT_OLLAMA_MODEL, DEFAULT_PERSONALITY, MAX_TURNS
@@ -17,6 +17,7 @@ from .speech_worker import SpeechWorker
 from .tts import DEFAULT_VOICE, PREVIEW, RATES, VOICES
 from .wake import DEFAULT_STOP_PHRASE, DEFAULT_WAKE_PHRASE, parse_wake_phrase
 from .worker import Worker
+from .windows_actions import captured_hotkey
 
 
 STATE_LABELS = {
@@ -603,6 +604,18 @@ class Controller(QObject):
         return [{"id": key, "label": value} for key, value in ACTION_LABELS.items()]
 
     @Property("QVariantList", constant=True)
+    def volumeActions(self):
+        return [{"id": key, "label": value} for key, value in VOLUME_LABELS.items()]
+
+    @Property("QVariantList", constant=True)
+    def mediaActions(self):
+        return [{"id": key, "label": value} for key, value in MEDIA_LABELS.items()]
+
+    @Property(int, constant=True)
+    def maxActionDelay(self):
+        return MAX_DELAY_MS
+
+    @Property("QVariantList", constant=True)
     def modelOptions(self):
         return [{"id": key, "label": value} for key, value in MODELS.items()]
 
@@ -758,26 +771,59 @@ class Controller(QObject):
         return str(Path(url.toLocalFile())) if url.isLocalFile() else ""
 
     def _refresh_commands(self):
-        self._commands = [
-            {"id": command.id, "name": command.name, "kind": command.kind,
-             "action": ACTION_LABELS[command.kind], "enabled": command.enabled,
-             "target": command.target, "phrases": list(command.phrases), "response": command.response}
-            for command in self.store.commands()
-        ]
+        self._commands = []
+        for command in self.store.commands():
+            actions = [self._action_fields(action) for action in command.actions]
+            action = actions[0]["label"] if len(actions) == 1 else f"Последовательность · {len(actions)}"
+            target = actions[0]["detail"] if len(actions) == 1 else " → ".join(item["label"] for item in actions)
+            self._commands.append({"id": command.id, "name": command.name, "kind": command.kind,
+                                   "action": action, "enabled": command.enabled, "target": target,
+                                   "actions": actions, "phrases": list(command.phrases), "response": command.response})
         self.commandsChanged.emit()
+
+    @staticmethod
+    def _action_fields(action):
+        return {"kind": action.kind, "target": action.target, "delay_ms": action.delay_ms,
+                "label": ACTION_LABELS[action.kind], "detail": action.detail}
+
+    @staticmethod
+    def _validated_action(kind, target, delay):
+        return Action(kind, validate_target(kind, target.strip()), delay)
+
+    @Slot(str, str, int, result="QVariantMap")
+    def validateCommandAction(self, kind, target, delay):
+        try:
+            return self._action_fields(self._validated_action(kind, target, delay))
+        except CommandError as exc:
+            return {"error": str(exc)}
+
+    @Slot(int, int, int, result="QVariantMap")
+    def captureHotkey(self, key, modifiers, scan):
+        try:
+            return {"value": captured_hotkey(key, modifiers, scan)}
+        except CommandError as exc:
+            return {"error": str(exc)}
 
     @Slot(int, str, str, str, str, bool, result=str)
     @Slot(int, str, str, str, str, bool, str, result=str)
     def saveCommand(self, command_id, name, kind, target, phrases, enabled, response=""):
+        return self.saveCommandActions(command_id, name, [{"kind": kind, "target": target}], phrases, enabled, response)
+
+    @Slot(int, str, "QVariantList", str, bool, str, result=str)
+    def saveCommandActions(self, command_id, name, actions, phrases, enabled, response):
         try:
-            command = Command(
-                command_id or None, name.strip(), kind, validate_target(kind, target.strip()),
+            entries = tuple(self._validated_action(item["kind"], item["target"], item.get("delay_ms", 0))
+                            for item in actions)
+            command = Command.from_actions(
+                command_id or None, name.strip(), entries,
                 tuple(line.strip() for line in phrases.splitlines() if line.strip()), enabled, response.strip(),
             )
             self.store.save(command)
             self._refresh_commands()
         except CommandError as exc:
             return str(exc)
+        except (AttributeError, KeyError, TypeError):
+            return "Проверьте настройки действий команды."
         except sqlite3.Error as exc:
             return f"Не удалось сохранить команду. {exc}"
         return ""
@@ -874,6 +920,8 @@ class Controller(QObject):
 
     @Slot(bool, str)
     def _action_result(self, succeeded, message):
+        if self._state == "closing" or self._pending is None:
+            return
         source, text, name, response = self._pending
         self._pending = None
         spoken = response if succeeded else ""

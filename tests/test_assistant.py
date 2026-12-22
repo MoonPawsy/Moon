@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, perf_counter
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock, patch
 
@@ -192,6 +192,62 @@ class AssistantFlowTests(unittest.TestCase):
                 asr.assert_called_once()
         finally:
             release.set()
+
+    def test_sequence_runs_in_order_with_a_pause_and_one_voice_response(self):
+        backend = self.backend
+        actions = [{"kind": "volume", "target": "set:30"},
+                   {"kind": "media", "target": "play", "delay_ms": 250},
+                   {"kind": "hotkey", "target": "Ctrl+S"}]
+        self.assertEqual(backend.saveCommandActions(0, "Музыка", actions, "Включи музыку", True, "Готово!"), "")
+        backend.setSpeechOption("enabled", "1")
+        started = []
+        timed_during_pause = Event()
+
+        def execute(action):
+            started.append((action.kind, perf_counter()))
+            return "Выполнено."
+
+        self.execute.side_effect = execute
+        with patch.object(backend.speech_worker.speech, "load"), \
+             patch.object(backend.speech_worker.speech, "synthesize", return_value=b"pcm") as synth, \
+             patch("moon.speech_worker.play_speech"):
+            backend.testText("Включи музыку")
+            self.wait_until(lambda: len(started) == 1)
+            QTimer.singleShot(25, timed_during_pause.set)
+            self.wait_until(timed_during_pause.is_set)
+            self.assertEqual(len(started), 1)
+            synth.assert_not_called()
+            self.wait_until(lambda: backend.available)
+            self.assertEqual([kind for kind, _ in started], ["volume", "media", "hotkey"])
+            self.assertGreaterEqual(started[1][1] - started[0][1], 0.22)
+            synth.assert_called_once()
+            self.assertEqual(synth.call_args.args[0], "Готово!")
+        self.assertEqual(backend.journal[0]["outcome"], "done")
+        self.assertFalse(any(isinstance(request, dict) for request in self.requests))
+
+    def test_sequence_stops_on_failure_and_reports_step_without_spoken_success(self):
+        backend = self.backend
+        actions = [{"kind": "volume", "target": "mute"}, {"kind": "media", "target": "pause"},
+                   {"kind": "hotkey", "target": "Ctrl+S"}]
+        self.assertEqual(backend.saveCommandActions(0, "Тише", actions, "Тише", True, "Готово!"), "")
+        backend.setSpeechOption("enabled", "1")
+        self.execute.side_effect = ["Выполнено.", OSError("Плеер недоступен"), "Не должно выполняться."]
+        with patch.object(backend.speech_worker.speech, "synthesize") as synth:
+            backend._voice_result("Тише")
+            self.wait_until(lambda: backend.available)
+            synth.assert_not_called()
+        self.assertEqual(self.execute.call_count, 2)
+        self.assertEqual(backend.journal[0]["outcome"], "error")
+        self.assertIn("действие 2 из 3", backend.journal[0]["message"])
+
+    def test_exit_cancels_a_pending_action_delay(self):
+        backend = self.backend
+        actions = [{"kind": "hotkey", "target": "Ctrl+S"}, {"kind": "media", "target": "pause", "delay_ms": 60000}]
+        self.assertEqual(backend.saveCommandActions(0, "Сохрани", actions, "Сохрани", True, ""), "")
+        backend.testText("Сохрани")
+        self.wait_until(lambda: self.execute.call_count == 1)
+        self.close_backend()
+        self.execute.assert_called_once()
 
     def test_commands_win_and_model_output_never_dispatches_an_action(self):
         backend = self.backend

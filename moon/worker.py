@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, Signal, Slot
+from PySide6.QtCore import QObject, Qt, QTimer, Signal, Slot
 
 from .actions import execute_action
 from .audio import Recorder, input_devices
@@ -32,6 +32,10 @@ class Worker(QObject):
         self.recognizer = Recognizer(cache)
         self.wake = WakeListener(cache, self, playback if playback is not None else PlaybackReference())
         self.ollama = OllamaClient(self)
+        self.actions = ()
+        self.action_index = 0
+        self.action_timer = QTimer(self, singleShot=True, timerType=Qt.TimerType.PreciseTimer)
+        self.action_timer.timeout.connect(self._execute_next)
         self.stream_finished.connect(self._stream_finished, Qt.ConnectionType.QueuedConnection)
         self.whisper_ready.connect(self._transcribe_loaded, Qt.ConnectionType.QueuedConnection)
 
@@ -125,12 +129,30 @@ class Worker(QObject):
 
     @Slot(object)
     def execute(self, command):
+        if self.closing or self.actions:
+            return
+        self.actions = command.actions
+        self.action_index = 0
+        self._execute_next()
+
+    @Slot()
+    def _execute_next(self):
+        if not self.actions:
+            return
+        count = len(self.actions)
         try:
-            message = execute_action(command)
+            message = execute_action(self.actions[self.action_index])
         except (OSError, ValueError) as exc:
-            self.action_done.emit(False, f"Не удалось выполнить действие. {exc}")
-        else:
-            self.action_done.emit(True, message)
+            position = f" {self.action_index + 1} из {count}" if count > 1 else ""
+            self.actions = ()
+            self.action_done.emit(False, f"Не удалось выполнить действие{position}. {exc}")
+            return
+        self.action_index += 1
+        if self.action_index < count:
+            self.action_timer.start(self.actions[self.action_index].delay_ms)
+            return
+        self.actions = ()
+        self.action_done.emit(True, message if count == 1 else f"Выполнена последовательность из {count} действий.")
 
     @Slot(str, str, str, int, str)
     def queue_speech(self, text, voice, rate, volume, emotion):
@@ -147,6 +169,8 @@ class Worker(QObject):
     @Slot()
     def shutdown(self):
         self.closing = True
+        self.action_timer.stop()
+        self.actions = ()
         self.recognizer.close()
         self.ollama.close()
         self.wake.shutdown()

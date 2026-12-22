@@ -1,9 +1,11 @@
 import os
+import re
 import subprocess
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .commands import Command, CommandError
+from .commands import MEDIA_LABELS, Action, Command, CommandError
+from .windows_actions import change_volume, control_media, normalize_hotkey, press_hotkey
 
 
 # File associations may execute code for scripts, installers and shortcuts.
@@ -18,9 +20,24 @@ DOCUMENT_EXTENSIONS = frozenset("""
 
 def validate_target(kind: str, target: str) -> str:
     if not target:
-        raise CommandError("Укажите адрес или путь для действия.")
+        raise CommandError("Запишите комбинацию клавиш." if kind == "hotkey" else
+                           "Укажите настройки действия.")
     if any(ord(char) < 32 or ord(char) == 127 for char in target):
-        raise CommandError("Адрес или путь содержит управляющие символы.")
+        raise CommandError("Настройки действия содержат управляющие символы.")
+    if kind == "volume":
+        mode, separator, value = target.partition(":")
+        if mode in {"mute", "unmute"} and not separator:
+            return mode
+        if (mode in {"set", "up", "down"} and re.fullmatch(r"[0-9]{1,3}", value)
+                and (0 if mode == "set" else 1) <= int(value) <= 100):
+            return f"{mode}:{int(value)}"
+        raise CommandError("Укажите уровень от 0 до 100% или шаг от 1 до 100%.")
+    if kind == "media":
+        if target not in MEDIA_LABELS:
+            raise CommandError("Выберите действие для плеера.")
+        return target
+    if kind == "hotkey":
+        return normalize_hotkey(target)
     if kind == "website":
         try:
             url = urlsplit(target)
@@ -47,8 +64,20 @@ def validate_target(kind: str, target: str) -> str:
     return str(path)
 
 
-def execute_action(command: Command) -> str:
+def execute_action(command: Command | Action) -> str:
     target = validate_target(command.kind, command.target)
+    if command.kind == "volume":
+        mode, _, value = target.partition(":")
+        level = change_volume(mode, int(value) if value else None)
+        if level is not None:
+            return f"Системная громкость {level}%."
+        return "Системный звук выключен." if mode == "mute" else "Системный звук включён."
+    if command.kind == "media":
+        control_media(target)
+        return f"Плеер принял действие «{MEDIA_LABELS[target]}»."
+    if command.kind == "hotkey":
+        press_hotkey(target)
+        return f"Нажата комбинация {target}."
     if command.kind != "website":
         try:
             path = Path(target).resolve(strict=True)

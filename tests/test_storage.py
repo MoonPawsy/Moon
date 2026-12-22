@@ -1,10 +1,11 @@
 import unittest
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from moon.commands import Command, CommandError
+from moon.commands import Action, Command, CommandError
 from moon.storage import Store, data_directory
 
 
@@ -90,6 +91,46 @@ class StorageTests(unittest.TestCase):
         event = self.store.journal()[0]
         self.assertEqual((event["source"], event["text"], event["command_name"], event["outcome"]),
                          ("voice", "открой сайт", self.command.name, "done"))
+
+    def test_migrates_a_single_action_without_losing_id_phrases_or_voice_response(self):
+        old_path = self.path.parent / "old.sqlite3"
+        old = sqlite3.connect(old_path)
+        try:
+            old.executescript("""
+                CREATE TABLE commands (id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+                    kind TEXT NOT NULL CHECK(kind IN ('program','website','file','folder')), target TEXT NOT NULL,
+                    enabled INTEGER NOT NULL, response TEXT NOT NULL DEFAULT '');
+                CREATE TABLE phrases (normalized TEXT PRIMARY KEY, command_id INTEGER NOT NULL
+                    REFERENCES commands(id) ON DELETE CASCADE, text TEXT NOT NULL, position INTEGER NOT NULL);
+                INSERT INTO commands VALUES (17, 'Сайт', 'website', 'https://example.org', 0, 'Готово!');
+                INSERT INTO phrases VALUES ('открой сайт', 17, 'Открой сайт', 0), ('сайт', 17, 'Сайт', 1);
+            """)
+        finally:
+            old.close()
+        expected = Command(17, "Сайт", "website", "https://example.org", ("Открой сайт", "Сайт"), False, "Готово!")
+        for _ in range(2):
+            migrated = Store(old_path)
+            try:
+                self.assertEqual(migrated.commands(), [expected])
+                self.assertIsNone(migrated.match("сайт"))
+            finally:
+                migrated.close()
+
+    def test_preserves_order_and_delays_and_rolls_back_actions_on_duplicate_phrase(self):
+        actions = (Action("volume", "set:25"), Action("media", "play", 700), Action("hotkey", "Ctrl+S", 100))
+        command = Command.from_actions(None, "Музыка", actions, ("Включи музыку",), response="Играет.")
+        command_id = self.store.save(command)
+        self.store.save(self.command)
+        self.reopen()
+        loaded = self.store.match("Включи музыку")
+        self.assertEqual(loaded, replace(command, id=command_id))
+        changed = replace(loaded, additional_actions=(), phrases=("Открой сайт",))
+        with self.assertRaisesRegex(CommandError, "уже используется"):
+            self.store.save(changed)
+        self.assertEqual(self.store.match("Включи музыку").actions, actions)
+        self.store.delete(command_id)
+        self.assertEqual(self.store.db.execute("SELECT COUNT(*) FROM command_actions WHERE command_id=?",
+                                              (command_id,)).fetchone()[0], 0)
 
     def test_journal_paginates_in_descending_order(self):
         for attempt in range(4):

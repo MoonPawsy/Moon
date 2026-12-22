@@ -31,7 +31,7 @@ def open_interrupt_log(directory: Path):
 def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Moon")
-    app.setApplicationVersion("1.3")
+    app.setApplicationVersion("1.5")
     app.setQuitOnLastWindowClosed(False)
     QQuickStyle.setStyle("Fusion")
     try:
