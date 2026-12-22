@@ -73,6 +73,9 @@ class Controller(QObject):
     _wake_config = Signal(bool, bool, str, str, int, bool, str)
     _transcribe = Signal(object, str)
     _get_ollama_models = Signal()
+    _preload_ollama = Signal(str)
+    _preload_speech = Signal()
+    _preload_wake = Signal()
     _ask = Signal(str, str, list, str)
     _speak = Signal(str, str, str, int, str)
     _cancel_chat = Signal()
@@ -97,11 +100,13 @@ class Controller(QObject):
         self._wake_revision = 0
         self._wake_state = "off"
         self._wake_message = ""
+        self._wake_model_state = "unloaded"
         self._ollama_model = store.setting("ollama_model", DEFAULT_OLLAMA_MODEL)
         self._personality = store.setting("personality", DEFAULT_PERSONALITY)
         self._ollama_models = []
         self._ollama_loading = False
         self._ollama_error = ""
+        self._ollama_warm = "unloaded"
         self._dialogue = []
         self._question = None
         self._followup_enabled = store.setting("followup", "0") == "1"
@@ -150,10 +155,14 @@ class Controller(QObject):
         self._wake_config.connect(self.worker.wake.configure)
         self._transcribe.connect(self.worker.transcribe)
         self._get_ollama_models.connect(self.worker.ollama.list_models)
+        self._preload_ollama.connect(self.worker.ollama.preload)
+        self._preload_speech.connect(self.speech_worker.preload)
+        self._preload_wake.connect(self.worker.wake.preload)
         self._ask.connect(self.worker.ollama.ask)
         self._cancel_chat.connect(self.worker.ollama.cancel_chat)
         self._speak.connect(self.worker.queue_speech)
         self.worker.speech_requested.connect(self.speech_worker.speak)
+        self.speech_worker.playback_devices.connect(self.worker.wake.playback_devices)
         self.speech_worker.playback_route.connect(self.worker.wake.prepare_playback)
         self._shutdown.connect(self.worker.shutdown)
         self._shutdown.connect(self.speech_worker.shutdown)
@@ -164,9 +173,11 @@ class Controller(QObject):
         self.worker.speech_failed.connect(self._voice_error)
         self.worker.action_done.connect(self._action_result)
         self.worker.wake.status.connect(self._update_wake)
+        self.worker.wake.model_status.connect(self._update_wake_model)
         self.worker.wake.captured.connect(self._wake_captured)
         self.worker.wake.interrupted.connect(self._voice_interrupt)
         self.worker.ollama.models_found.connect(self._update_ollama_models)
+        self.worker.ollama.warm_changed.connect(self._update_ollama_warm)
         self.worker.ollama.answered.connect(self._ollama_answer)
         self.worker.ollama.cancelled.connect(self._chat_cancelled)
         self.speech_worker.phase.connect(self._speech_phase)
@@ -181,6 +192,12 @@ class Controller(QObject):
         self.thread.start()
         self.speech_thread.start()
         self.refreshDevices()
+
+    def preload_models(self):
+        self._preload_wake.emit()
+        self._select_model.emit(self._preferences_model)
+        self._preload_speech.emit()
+        self._preload_ollama.emit(self._ollama_model)
 
     @Property(str, notify=statusChanged)
     def state(self):
@@ -223,18 +240,34 @@ class Controller(QObject):
         return {
             "off": "Прослушивание выключено",
             "paused": "Прослушивание приостановлено",
-            "wake_loading": "Подготовка Vosk. При первом включении модель скачивается из интернета.",
+            "wake_loading": self.wakeModelStatus,
             "wake_starting": "Подключение микрофона",
             "listening": "Микрофон включён. Ожидание фразы активации.",
             "wake_prompt": "Фраза активации распознана",
             "auto_recording": "Запись команды. Пауза в речи завершает запись.",
             "followup": "Микрофон включён. Можно продолжить без фразы активации.",
             "wake_error": "Прослушивание прервано",
-            "stop_loading": "Vosk готовится распознавать фразу остановки.",
+            "stop_loading": self.wakeModelStatus,
             "stop_starting": "Подключение микрофона для голосовой остановки.",
             "stop_listening": "Микрофон распознаёт только фразу остановки.",
             "stop_error": "Голосовая остановка временно недоступна.",
         }[self._wake_state]
+
+    @Property(str, notify=activationStatusChanged)
+    def wakeModelStatus(self):
+        return {
+            "unloaded": "Модель Vosk ожидает подготовки.",
+            "checking": "Проверка кэша Vosk…",
+            "downloading": "Скачивание модели Vosk…",
+            "loading": "Загрузка модели Vosk в память…",
+            "ready": "Модель Vosk готова.",
+            "error": "Не удалось загрузить модель Vosk.",
+        }[self._wake_model_state]
+
+    @Slot(str)
+    def _update_wake_model(self, state):
+        self._wake_model_state = state
+        self.activationStatusChanged.emit()
 
     def _sync_wake(self):
         active = self.available and not self._discovering
@@ -363,6 +396,10 @@ class Controller(QObject):
             return "Проверка локальных моделей…"
         if self._ollama_error:
             return self._ollama_error
+        if self._ollama_warm == "loading":
+            return "Загрузка модели Ollama в память…"
+        if self._ollama_warm == "ready":
+            return "Модель Ollama готова."
         if self._ollama_model not in self._ollama_models:
             return "Загрузите модель в Ollama и обновите список."
         return "Локальная модель готова к запросу."
@@ -401,11 +438,21 @@ class Controller(QObject):
         self._ollama_error = error
         self.ollamaChanged.emit()
 
+    @Slot(str, str, str)
+    def _update_ollama_warm(self, model, state, error):
+        if model == self._ollama_model:
+            self._ollama_warm = state
+            self._ollama_error = error
+            self.ollamaChanged.emit()
+
     @Slot(str)
     def setOllamaModel(self, model):
-        if self.available and model in self._ollama_models and self._save_preference("ollama_model", model):
+        if (self.available and model != self._ollama_model and model in self._ollama_models
+                and self._save_preference("ollama_model", model)):
             self._ollama_model = model
             self._ollama_error = ""
+            self._ollama_warm = "loading"
+            self._preload_ollama.emit(model)
         self.ollamaChanged.emit()
 
     @Slot(str, result=bool)
@@ -474,8 +521,10 @@ class Controller(QObject):
     @Property(str, notify=speechStatusChanged)
     def speechStatus(self):
         return self._tts_error or {
-            "unloaded": "Dialogs-RU загрузится при первом озвучивании.",
-            "loading": "Загрузка модели Dialogs-RU VITS2…",
+            "unloaded": "Модель Dialogs-RU ожидает подготовки.",
+            "checking": "Проверка кэша Dialogs-RU…",
+            "downloading": "Скачивание модели Dialogs-RU VITS2…",
+            "loading": "Загрузка модели Dialogs-RU VITS2 в память…",
             "ready": "Модель Dialogs-RU готова.",
             "error": "Ошибка озвучивания.",
         }[self._tts_state]
@@ -564,8 +613,10 @@ class Controller(QObject):
     @Property(str, notify=settingsChanged)
     def modelStatus(self):
         return {
-            "unloaded": "Загрузится при первом распознавании",
-            "loading": "Подготовка модели · первый запуск может занять больше времени",
+            "unloaded": "Модель ожидает подготовки",
+            "checking": "Проверка кэша Faster Whisper…",
+            "downloading": "Скачивание модели Faster Whisper…",
+            "loading": "Загрузка модели Faster Whisper в память…",
             "ready": "Модель загружена",
             "error": "Ошибка загрузки · повторите запись для новой попытки",
         }[self._model_state]

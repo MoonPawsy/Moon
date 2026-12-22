@@ -1,4 +1,5 @@
 import json
+from base64 import b64decode
 import os
 import re
 import sys
@@ -28,9 +29,10 @@ def parse_wake_phrase(text: str) -> str:
     return text
 
 
-def load_wake_model(cache: Path):
+def load_wake_model(cache: Path, status=lambda _: None):
     model_dir = cache / MODEL_NAME
     if not model_dir.is_dir():
+        status("downloading")
         cache.mkdir(parents=True, exist_ok=True)
         with TemporaryFile(dir=cache) as archive:
             with urlopen(MODEL_URL, timeout=20) as response:
@@ -47,6 +49,7 @@ def load_wake_model(cache: Path):
                 except FileExistsError:
                     if not model_dir.is_dir():
                         raise
+    status("loading")
     if os.name == "nt" and not str(model_dir).isascii():
         # The Windows Vosk build cannot reliably open Unicode paths.
         return model_dir
@@ -111,22 +114,39 @@ class WakeDetector:
         return ("low_confidence" if score < confidence else "accepted"), score
 
 
-def serve_wake(phrase: str, early=False):
+def serve_wake():
     """Run Vosk from its model directory when the absolute path is incompatible."""
     try:
-        detector = WakeDetector(open_wake_model(Path(".")), phrase, early=early)
-        print('{"ready": true}', flush=True)
-        last_decision = None
-        while pcm := sys.stdin.buffer.read(FRAME_BYTES * 3):
-            matched = detector.feed(pcm)
-            decision = detector.decision
-            if decision is not None and decision[:2] != last_decision:
-                print(json.dumps({"decision": decision}), flush=True)
-                last_decision = decision[:2]
-            if matched:
-                print('{"activated": true}', flush=True)
+        model = open_wake_model(Path("."))
     except Exception as exc:
         print(json.dumps({"error": str(exc)}), flush=True)
+        return
+    print('{"loaded": true}', flush=True)
+    detector, session, last_decision = None, None, None
+    pending = bytearray()
+    for line in sys.stdin.buffer:
+        message = json.loads(line)
+        if "phrase" in message:
+            session, detector, last_decision = message["session"], None, None
+            pending.clear()
+            try:
+                detector = WakeDetector(model, message["phrase"], early=message["early"])
+            except Exception as exc:
+                print(json.dumps({"session": session, "error": str(exc)}), flush=True)
+            else:
+                print(json.dumps({"session": session, "ready": True}), flush=True)
+        elif detector is not None and message["session"] == session:
+            pending.extend(b64decode(message["pcm"]))
+            while len(pending) >= FRAME_BYTES * 3:
+                pcm = bytes(pending[:FRAME_BYTES * 3])
+                del pending[:FRAME_BYTES * 3]
+                matched = detector.feed(pcm)
+                decision = detector.decision
+                if decision is not None and decision[:2] != last_decision:
+                    print(json.dumps({"session": session, "decision": decision}), flush=True)
+                    last_decision = decision[:2]
+                if matched:
+                    print(json.dumps({"session": session, "activated": True}), flush=True)
 
 
 class CommandCapture:

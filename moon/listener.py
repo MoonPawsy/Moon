@@ -1,5 +1,6 @@
 import audioop
 import logging
+import sys
 from concurrent.futures import Future
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -8,7 +9,7 @@ from time import monotonic
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
-from .audio import duplex_format, open_input
+from .audio import WASAPI, duplex_format, open_input, playback_outputs, refresh_portaudio
 from .echo import PlaybackReference
 from .wake import CommandCapture, FRAME_BYTES, SAMPLE_RATE, WakeDetector, load_wake_model
 from .wake_process import ProcessWakeDetector
@@ -98,6 +99,7 @@ def play_activation_sound():
 
 class WakeListener(QObject):
     status = Signal(int, str, str)
+    model_status = Signal(str)
     captured = Signal(int, object)
     interrupted = Signal(int)
 
@@ -110,7 +112,9 @@ class WakeListener(QObject):
         self.phrase = ""
         self.failed = False
         self.model = None
+        self.process_model = None
         self.loading = None
+        self.listen_requested = False
         self.input = None
         self.detector = None
         self.capture = None
@@ -127,6 +131,8 @@ class WakeListener(QObject):
         self._duplex_capture = None
         self.timer = QTimer(self)
         self.timer.timeout.connect(self._poll)
+        self.model_timer = QTimer(self, interval=50)
+        self.model_timer.timeout.connect(self._poll_model)
 
     @Slot(bool, bool, str, str, int, bool, str)
     def configure(self, enabled, active, phrase, device, revision, followup=False, stop_phrase=""):
@@ -139,9 +145,8 @@ class WakeListener(QObject):
             self.revision = revision
             self.phrase, self.device = stop_phrase or phrase, device
             self.failed = False
-            if self.loading is not None and self.loading.done() and self.loading.exception():
-                self.loading = None
-        if not self.stop_only and (not active or not enabled):
+        self.listen_requested = self.stop_only or (active and enabled)
+        if not self.listen_requested:
             self.stop()
             if not self.failed:
                 self._report("paused" if enabled else "off")
@@ -153,33 +158,85 @@ class WakeListener(QObject):
                 self._report("wake_starting")
                 self._open_microphone()
             elif self.model is None:
-                if self.loading is None:
-                    self._begin_loading()
                 self._report("stop_loading" if self.stop_only else "wake_loading")
-                self.timer.start(100)
+                self._begin_loading()
             else:
                 self._start_input()
 
+    @Slot()
+    def preload(self):
+        self._begin_loading()
+
     def _begin_loading(self):
+        if self.model is not None or self.loading is not None or self.process_model is not None:
+            return
         future = Future()
         cache = self.cache
+        self.model_status.emit("checking")
+
+        def status(state):
+            try:
+                self.model_status.emit(state)
+            except RuntimeError:
+                pass
 
         def load():
             try:
-                future.set_result(load_wake_model(cache))
+                future.set_result(load_wake_model(cache, status))
             except Exception as exc:
                 future.set_exception(exc)
 
         self.loading = future
+        self.model_timer.start()
         Thread(target=load, name="Moon Vosk loader", daemon=True).start()
+
+    @Slot()
+    def _poll_model(self):
+        if not self.loading.done():
+            return
+        self.model_timer.stop()
+        future, self.loading = self.loading, None
+        try:
+            model = future.result()
+        except Exception as exc:
+            self._model_failed(str(exc))
+            return
+        if isinstance(model, Path):
+            process = self.process_model = ProcessWakeDetector(self)
+            process.loaded.connect(self._process_model_ready)
+            process.model_failed.connect(self._model_failed)
+            process.ready.connect(self._open_microphone)
+            process.failed.connect(self._detector_failed)
+            process.start(model)
+        else:
+            self.model = model
+            self._model_ready()
+
+    @Slot()
+    def _process_model_ready(self):
+        self.model = self.process_model
+        self._model_ready()
+
+    def _model_ready(self):
+        self.model_status.emit("ready")
+        if self.listen_requested and self.input is None and self.detector is None:
+            self._start_input()
+
+    @Slot(str)
+    def _model_failed(self, message):
+        self.model_status.emit("error")
+        if self.listen_requested:
+            self._fail(f"Не удалось загрузить Vosk. {message}")
+        process, self.process_model = self.process_model, None
+        self.model = None
+        if process is not None:
+            process.close()
 
     def _start_input(self):
         self._report("stop_starting" if self.stop_only else "wake_starting")
-        if isinstance(self.model, Path):
-            self.detector = ProcessWakeDetector(self)
-            self.detector.ready.connect(self._open_microphone)
-            self.detector.failed.connect(self._detector_failed)
-            self.detector.start(self.model, self.phrase, early=self.stop_only)
+        if isinstance(self.model, ProcessWakeDetector):
+            self.detector = self.model
+            self.detector.configure(self.phrase, early=self.stop_only)
             return
         try:
             self.detector = WakeDetector(self.model, self.phrase, early=self.stop_only)
@@ -213,24 +270,43 @@ class WakeListener(QObject):
         self._report("stop_listening" if self.stop_only else "followup" if self.followup else "listening")
         self.timer.start(45)
 
-    @Slot(object, object, bool)
-    def prepare_playback(self, attempt, result, fallback):
+    @Slot(object)
+    def playback_devices(self, result):
+        try:
+            outputs = playback_outputs()
+            if sys.platform == "win32" and not any(output.host == WASAPI for output in outputs):
+                # A newly connected default endpoint may be missing from PortAudio's snapshot.
+                previous, self.input = self.input, None
+                try:
+                    if previous is not None:
+                        previous.close()
+                    refresh_portaudio()
+                    outputs = playback_outputs()
+                finally:
+                    if previous is not None:
+                        self._open_microphone()
+            result.set_result(outputs)
+        except Exception as exc:
+            result.set_exception(exc)
+
+    @Slot(object, object, object, bool)
+    def prepare_playback(self, attempt, result, output, prefer_duplex):
         if not attempt.active:
             result.set_result(None)
             return
-        if fallback and self.input is not None and self.input is self._duplex_capture:
+        if self.input is not None and self.input is self._duplex_capture:
             self.input.close()
             self.input = None
             self._duplex_capture = None
             self._open_microphone()
         self._playback_attempt = attempt
         self._duplex_capture = None
-        if fallback or not self.stop_only or self.failed:
+        if not prefer_duplex or not self.stop_only or self.failed:
             result.set_result(None)
             return
         previous = None
         try:
-            audio_format = duplex_format(self.device)
+            audio_format = duplex_format(self.device, output)
             capture = WakeInput(self.device, duplex=audio_format)
             if self.input is not None:
                 last_frame, frames = self.input.last_callback
@@ -243,7 +319,7 @@ class WakeListener(QObject):
                 self.last_data = monotonic()
             self._duplex_capture = capture
         except Exception as exc:
-            STOP_LOG.warning("playback_duplex_unavailable playback=%d detail=%s", attempt.id, exc)
+            STOP_LOG.info("playback_duplex_unavailable playback=%d host=%s detail=%s", attempt.id, output.host, exc)
             if self.input is None and previous is not None:
                 self._open_microphone()
             result.set_result(None)
@@ -253,15 +329,6 @@ class WakeListener(QObject):
     @Slot()
     def _poll(self):
         if self.input is None:
-            if self.loading is None or not self.loading.done():
-                return
-            future, self.loading = self.loading, None
-            try:
-                self.model = future.result()
-            except Exception as exc:
-                self._fail(f"Не удалось загрузить Vosk. Проверьте интернет и свободное место. {exc}")
-            else:
-                self._start_input()
             return
 
         try:
@@ -304,9 +371,12 @@ class WakeListener(QObject):
                 break
         now = monotonic()
         if self.input is not None and now - self.last_data > 3:
+            attempt = self._playback_attempt
+            if self.input is self._duplex_capture and attempt.active and attempt.first_output_at is None:
+                # Playback owns startup recovery and will restore capture after closing the stream.
+                return
             if self.stop_only:
                 frame_at, frames = self.input.last_callback
-                attempt = self._playback_attempt
                 started = attempt.first_output_at if attempt else None
                 STOP_LOG.warning(
                     "microphone_no_frames session=%d playback=%s mode=%s first_output_at=%s "
@@ -375,6 +445,7 @@ class WakeListener(QObject):
             self._report("stop_error" if self.stop_only else "wake_error", message)
 
     def stop(self):
+        self.listen_requested = False
         self.timer.stop()
         detector, self.detector = self.detector, None
         self.capture = None
@@ -398,5 +469,13 @@ class WakeListener(QObject):
             return False
         finally:
             if isinstance(detector, ProcessWakeDetector):
-                detector.close()
+                detector.reset()
         return True
+
+    def shutdown(self):
+        self.model_timer.stop()
+        self.stop()
+        if self.process_model is not None:
+            self.process_model.close()
+            self.process_model = None
+        self.model = None

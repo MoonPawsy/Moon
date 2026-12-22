@@ -7,6 +7,7 @@ from .audio import Recorder, input_devices
 from .echo import PlaybackReference
 from .listener import WakeListener
 from .ollama import OllamaClient
+from .performance import measure
 from .recognition import Recognizer
 
 
@@ -20,16 +21,19 @@ class Worker(QObject):
     stream_finished = Signal(int)
     stopped = Signal()
     speech_requested = Signal(str, str, str, int, str)
+    whisper_ready = Signal(object, str, object)
 
     def __init__(self, cache: Path, playback: PlaybackReference | None = None):
         super().__init__()
         self.recorder = None
         self.recording_id = 0
         self.discovered = False
+        self.closing = False
         self.recognizer = Recognizer(cache)
         self.wake = WakeListener(cache, self, playback if playback is not None else PlaybackReference())
         self.ollama = OllamaClient(self)
         self.stream_finished.connect(self._stream_finished, Qt.ConnectionType.QueuedConnection)
+        self.whisper_ready.connect(self._transcribe_loaded, Qt.ConnectionType.QueuedConnection)
 
     @Slot()
     def discover(self):
@@ -78,20 +82,32 @@ class Worker(QObject):
 
     @Slot(object, str)
     def transcribe(self, audio, model: str):
-        self.select_model(model)
-        if self.recognizer.model is None:
+        future = self.select_model(model)
+        if not future.done():
             self.phase.emit("loading")
-            self.model_changed.emit(model, "loading")
+
+        def dispatch(loaded):
+            try:
+                self.whisper_ready.emit(audio, model, loaded)
+            except RuntimeError:
+                # A background download can finish after the Qt worker has closed.
+                pass
+
+        future.add_done_callback(dispatch)
+
+    @Slot(object, str, object)
+    def _transcribe_loaded(self, audio, model, future):
+        if self.closing:
+            return
         try:
-            self.recognizer.load()
+            loaded = future.result()
         except Exception as exc:
-            self.model_changed.emit(model, "error")
             self.speech_failed.emit(f"Не удалось загрузить модель. Проверьте интернет и свободное место. {exc}")
             return
-        self.model_changed.emit(model, "ready")
         self.phase.emit("recognizing")
         try:
-            text = self.recognizer.transcribe(audio)
+            with measure("recognition_finished", model):
+                text = self.recognizer.transcribe(loaded, audio)
         except Exception as exc:
             self.speech_failed.emit(f"Ошибка распознавания. {exc}")
         else:
@@ -99,7 +115,13 @@ class Worker(QObject):
 
     @Slot(str)
     def select_model(self, model: str):
-        self.recognizer.select(model)
+        def status(state):
+            try:
+                self.model_changed.emit(model, state)
+            except RuntimeError:
+                pass
+
+        return self.recognizer.preload(model, status)
 
     @Slot(object)
     def execute(self, command):
@@ -124,7 +146,9 @@ class Worker(QObject):
 
     @Slot()
     def shutdown(self):
+        self.closing = True
+        self.recognizer.close()
         self.ollama.close()
-        self.wake.stop()
+        self.wake.shutdown()
         self._discard_recording()
         self.stopped.emit()

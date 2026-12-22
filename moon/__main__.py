@@ -59,7 +59,9 @@ def main() -> int:
     if loaded and has_tray:
         tray = Tray(engine.rootObjects()[0], backend)
         tray.show()
-    elif not loaded:
+    if loaded:
+        backend.preload_models()
+    else:
         backend.shutdown()
     try:
         exit_code = app.exec()

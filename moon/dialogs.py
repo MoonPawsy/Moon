@@ -122,9 +122,8 @@ def _render_sentence(model, sentence, voice, rate, volume, emotion_mode, chunks)
                 chunks.append(bytes(round(SAMPLE_RATE * pause / 1000) * 2))
 
 
-def load_dialogs(cache: Path):
+def load_dialogs(cache: Path, status=lambda _: None):
     os.environ["HF_HOME"] = str(cache)
-    import torch
     from huggingface_hub import snapshot_download
     from huggingface_hub.errors import LocalEntryNotFoundError
 
@@ -134,7 +133,11 @@ def load_dialogs(cache: Path):
     except LocalEntryNotFoundError:
         snapshot = None
     if snapshot is None or not all((snapshot / name).is_file() for name in MODEL_FILES):
+        status("downloading")
         snapshot = Path(snapshot_download(**options))
+
+    status("loading")
+    import torch
 
     # Upstream uses top-level imports. Its search path and model settings stay in this process.
     sys.path.insert(0, str(snapshot))
@@ -149,7 +152,7 @@ def load_dialogs(cache: Path):
 def serve_dialogs(connection, cache: Path):
     with connection:
         try:
-            model = load_dialogs(cache)
+            model = load_dialogs(cache, lambda state: connection.send((None, state)))
         except Exception as exc:
             connection.send((False, f"Не удалось загрузить Dialogs-RU. {exc}"))
             return

@@ -26,7 +26,7 @@ PageScroll {
         case "wake_error": return backend.activationStatus
         case "recording": return "Произнесите команду и нажмите «Остановить запись»."
         case "finishing": return "Подготавливаем звук к распознаванию."
-        case "loading": return "При первом запуске модель скачивается из интернета."
+        case "loading": return backend.modelStatus
         case "recognizing": return "Преобразуем запись в текст."
         case "asking": return "Локальная модель Ollama обрабатывает ваш вопрос."
         case "tts_loading": return backend.speechStatus

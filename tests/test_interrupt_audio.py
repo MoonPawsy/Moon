@@ -10,10 +10,10 @@ import numpy as np
 import sounddevice as sd
 from PySide6.QtCore import QCoreApplication, QObject
 
-from moon.audio import DuplexFormat, PlaybackAttempt
+from moon.audio import WASAPI, DuplexFormat, OutputDevice, PlaybackAttempt
 from moon.echo import PlaybackReference
 from moon.listener import WakeListener
-from moon.tts import DuplexUnavailable, play_speech
+from moon.tts import PlaybackUnavailable, play_speech
 from moon.wake import SAMPLE_RATE, WakeDetector
 
 
@@ -114,22 +114,26 @@ class InterruptAudioTests(unittest.TestCase):
     def test_playback_aborts_output_stream_when_stop_is_requested(self):
         cancelled = Event()
         reference = PlaybackReference()
-        with patch("sounddevice.query_devices", return_value={"default_samplerate": 22050}), \
-             patch("sounddevice.check_output_settings"), patch("sounddevice.RawOutputStream") as output:
+        device = OutputDevice(7, WASAPI, "Speakers", 22050, 2)
+        with patch("sounddevice.check_output_settings"), patch("sounddevice.RawOutputStream") as output, \
+             patch("sounddevice.WasapiSettings") as settings:
             stream = output.return_value
 
             def start():
                 cancelled.set()
 
             stream.start.side_effect = start
-            play_speech(bytes(44100), cancelled.is_set, reference)
+            play_speech(bytes(44100), cancelled.is_set, reference, device=device)
+            self.assertEqual(output.call_args.kwargs["device"], device.index)
+            settings.assert_called_once_with(exclusive=False, auto_convert=True)
             stream.abort.assert_called_once_with()
             stream.close.assert_called_once_with()
 
     def test_duplex_start_failure_closes_stream_before_restoring_microphone(self):
         parent = QObject()
         listener = WakeListener(Path("."), parent, PlaybackReference())
-        audio_format = DuplexFormat((0, 1), 16000, (1, 1), "MME")
+        audio_format = DuplexFormat((0, 1), 16000, (1, 1))
+        output = OutputDevice(1, "MME", "Speakers", 16000, 1)
         attempt = PlaybackAttempt()
         attempt_route, restore_route = Future(), Future()
         first, restored = Mock(), Mock()
@@ -139,14 +143,14 @@ class InterruptAudioTests(unittest.TestCase):
             listener.model = Mock()
             listener.configure(False, False, "Лукас", "mic", 7, stop_phrase="Замолчи")
             try:
-                listener.prepare_playback(attempt, attempt_route, False)
+                listener.prepare_playback(attempt, attempt_route, output, True)
                 native.return_value.start.side_effect = sd.PortAudioError("driver rejected duplex")
-                with self.assertRaises(DuplexUnavailable):
+                with self.assertRaises(PlaybackUnavailable):
                     play_speech(bytes(44100), lambda: False, listener.playback,
-                                attempt=attempt, duplex=attempt_route.result())
+                                device=output, attempt=attempt, duplex=attempt_route.result())
                 first.close.assert_called_once_with(ignore_errors=False)
                 native.return_value.close.assert_called_once_with()
-                listener.prepare_playback(attempt, restore_route, True)
+                listener.prepare_playback(attempt, restore_route, output, False)
                 self.assertIsNone(restore_route.result())
                 restored.start.assert_called_once_with()
                 self.assertIs(listener.input.stream, restored)
@@ -157,13 +161,14 @@ class InterruptAudioTests(unittest.TestCase):
         parent = QObject()
         listener = WakeListener(Path("."), parent, PlaybackReference())
         attempt, result = PlaybackAttempt(), Future()
-        audio_format = DuplexFormat((0, 1), 16000, (1, 1), "MME")
+        audio_format = DuplexFormat((0, 1), 16000, (1, 1))
+        output = OutputDevice(1, "MME", "Speakers", 16000, 1)
         with patch("moon.listener.open_input", return_value=(Mock(), 16000, 1)), \
              patch("moon.listener.duplex_format", return_value=audio_format), patch("moon.listener.WakeDetector"), \
              patch("moon.listener.monotonic", return_value=20.0):
             listener.model = Mock()
             listener.configure(False, False, "Лукас", "mic", 7, stop_phrase="Замолчи")
-            listener.prepare_playback(attempt, result, False)
+            listener.prepare_playback(attempt, result, output, True)
             attempt.mode = "duplex"
             attempt.first_output_at = 16.0
             listener.last_data = 16.2

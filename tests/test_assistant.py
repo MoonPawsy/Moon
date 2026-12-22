@@ -13,7 +13,7 @@ from unittest.mock import ANY, Mock, patch
 
 from PySide6.QtCore import QCoreApplication, QEventLoop, QTimer
 
-from moon.audio import DuplexFormat
+from moon.audio import WASAPI, DuplexFormat, OutputDevice
 from moon.controller import Controller
 from moon.ollama import DEFAULT_OLLAMA_MODEL, chat_request, local_models
 from moon.storage import Store
@@ -104,6 +104,9 @@ class AssistantFlowTests(unittest.TestCase):
 
             def do_POST(self):
                 owner.requests.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+                if self.path == "/api/generate":
+                    self.send_json({"done": True, "done_reason": "load"})
+                    return
                 if owner.check_disconnect:
                     readable, _, _ = select.select([self.connection], [], [], 3)
                     if readable:
@@ -127,6 +130,8 @@ class AssistantFlowTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         self.enterContext(patch("moon.ollama.OLLAMA_URL", f"http://127.0.0.1:{server.server_port}"))
         self.enterContext(patch("moon.worker.input_devices", return_value=[]))
+        self.output_device = OutputDevice(1, WASAPI, "Test speakers", 16000, 1)
+        self.outputs = self.enterContext(patch("moon.listener.playback_outputs", return_value=(self.output_device,)))
         self.execute = self.enterContext(patch("moon.worker.execute_action", return_value="Сайт открыт."))
         self.backend = Controller(store, root)
         self.addCleanup(self.close_backend)
@@ -151,6 +156,42 @@ class AssistantFlowTests(unittest.TestCase):
     def close_backend(self):
         self.backend.shutdown()
         self.wait_until(lambda: self.backend.canClose)
+
+    def test_startup_preloads_selected_models_without_using_microphone(self):
+        backend = self.backend
+        loading = Event()
+        release = Event()
+        self.addCleanup(release.set)
+
+        def whisper(_cache, model, status, _interrupted):
+            self.assertEqual(model, "small")
+            status("downloading")
+            loading.set()
+            release.wait(3)
+            status("loading")
+            return Mock()
+
+        try:
+            with patch("moon.recognition.load_whisper", side_effect=whisper) as asr, \
+                 patch("moon.listener.load_wake_model", return_value=Mock()) as vosk, \
+                 patch("moon.listener.WakeInput") as microphone, \
+                 patch.object(backend.speech_worker.speech, "start_loading") as tts, \
+                 patch.object(backend.speech_worker.speech, "poll_loading", return_value=True):
+                backend.preload_models()
+                self.wait_until(lambda: loading.is_set() and "Скачивание" in backend.modelStatus
+                                and "готова" in backend.ollamaStatus and "готова" in backend.wakeModelStatus)
+                self.assertTrue(backend.available)
+                self.assertFalse(backend.activationEnabled)
+                self.assertFalse(backend.dialogue)
+                microphone.assert_not_called()
+                vosk.assert_called_once()
+                tts.assert_called_once()
+                self.assertIn({"model": DEFAULT_OLLAMA_MODEL, "stream": False, "keep_alive": -1}, self.requests)
+                release.set()
+                self.wait_until(lambda: "загружена" in backend.modelStatus)
+                asr.assert_called_once()
+        finally:
+            release.set()
 
     def test_commands_win_and_model_output_never_dispatches_an_action(self):
         backend = self.backend
@@ -334,6 +375,11 @@ class AssistantFlowTests(unittest.TestCase):
         status = SimpleNamespace(input_underflow=False, input_overflow=False)
         timing = SimpleNamespace(inputBufferAdcTime=0, outputBufferDacTime=0, currentTime=0)
         near_end = b"\x21\x00" * 320
+        fallback = OutputDevice(2, "Windows DirectSound", self.output_device.name, 16000, 1)
+        self.outputs.return_value = (self.output_device, fallback)
+
+        def duplex_format(_device, output):
+            return DuplexFormat((0, output.index), 16000, (1, 1))
 
         def microphone(_device, receive, _interrupted, **_options):
             stream = Mock()
@@ -344,12 +390,15 @@ class AssistantFlowTests(unittest.TestCase):
         def duplex_stream(**options):
             stream = Mock(active=True)
             callback = options["callback"]
+            if options["device"][1] == self.output_device.index:
+                stream.start.side_effect = sd.PortAudioError("WASAPI duplex is unavailable")
+                return stream
 
             def exchange():
                 while not released.wait(0.01):
                     # The fake driver starves capture if the old input stream is still open.
                     data = near_end if say_stop.is_set() else bytes(640)
-                    status.input_underflow = not inputs or not inputs[0].close.called
+                    status.input_underflow = not inputs or not inputs[-1].close.called
                     output = bytearray(640)
                     try:
                         callback(data, output, 320, timing, status)
@@ -378,10 +427,12 @@ class AssistantFlowTests(unittest.TestCase):
 
         with patch("moon.listener.load_wake_model", return_value=Mock()), \
              patch("moon.listener.open_input", side_effect=microphone), \
-             patch("moon.listener.duplex_format", return_value=DuplexFormat((0, 1), 16000, (1, 1), "MME")), \
+             patch("moon.listener.duplex_format", side_effect=duplex_format), \
              patch("moon.listener.WakeDetector") as detector, \
              patch.object(backend.speech_worker.speech, "load"), \
              patch.object(backend.speech_worker.speech, "synthesize", side_effect=synthesize), \
+             patch("moon.tts.PLAYBACK_START_TIMEOUT", 0.2), patch("sounddevice.check_output_settings"), \
+             self.assertLogs("moon.interrupt", level="WARNING") as diagnostics, \
              patch("sounddevice.RawOutputStream") as output, patch("sounddevice.RawStream", side_effect=duplex_stream) as duplex:
             detector.return_value.feed.side_effect = lambda pcm: pcm == near_end
             backend._voice_result("Начни отвечать")
@@ -391,10 +442,14 @@ class AssistantFlowTests(unittest.TestCase):
             say_stop.set()
             self.wait_until(lambda: backend.available)
             self.assertTrue(released.is_set())
-            duplex.assert_called_once()
-            output.assert_not_called()
+            self.assertEqual([call.kwargs["device"] for call in duplex.call_args_list], [(0, 1), (0, 2)])
+            output.assert_called_once()
+            output.return_value.close.assert_called_once_with()
             inputs[0].close.assert_called_once_with(ignore_errors=False)
+            inputs[1].close.assert_called_once_with(ignore_errors=False)
             detector.return_value.feed.assert_any_call(near_end)
+            self.assertTrue(any("playback_start_timeout" in entry and "callbacks=0" in entry
+                                for entry in diagnostics.output))
         self.assertEqual(backend.state, "idle")
 
     def test_stop_during_synthesis_skips_playback_and_followup(self):

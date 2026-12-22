@@ -146,7 +146,8 @@ PageScroll {
                 }
                 Text {
                     Layout.fillWidth: true
-                    text: activation.error || page.backend.activationStatus
+                    text: activation.error || (page.backend.activationStatus === page.backend.wakeModelStatus
+                        ? page.backend.activationStatus : page.backend.activationStatus + " · " + page.backend.wakeModelStatus)
                     color: activation.error || page.backend.state === "wake_error" ? Theme.red : Theme.muted
                     font.pixelSize: 13
                     wrapMode: Text.Wrap
